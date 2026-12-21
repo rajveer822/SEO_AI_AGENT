@@ -256,6 +256,14 @@ export default function SourceWorkspacePage() {
   });
   const sandboxRun = () => act("Running isolated Docker checks…", async () => {
     if (!activeFix) return;
+    const health = await api<{ docker?: { status: string; message: string } }>("/health");
+    if (health.docker && health.docker.status !== "operational") {
+      throw new Error(health.docker.message || ({
+        cli_missing: "Docker CLI is missing from the Celery worker. Rebuild the worker image.",
+        daemon_unavailable: "Docker daemon is unavailable to the worker. Check Docker Desktop and the socket mount.",
+        permission_denied: "The worker cannot access the Docker socket. Set DOCKER_GID to the socket group and recreate the worker.",
+      } as Record<string, string>)[health.docker.status] || "Docker sandbox is unavailable. Check Celery worker and Docker status.");
+    }
     const result = await api<{ run_id: string }>(`/sandbox/${activeFix.job_id}/run`, { method: "POST" });
     for (let attempt = 0; attempt < 210; attempt++) {
       const response = await api<{ items: { status: string; error: string | null }[] }>(`/sandbox/${activeFix.job_id}/results`);

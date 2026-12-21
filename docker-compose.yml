@@ -27,17 +27,13 @@ services:
     ports: ["8000:8000"]
     volumes:
       - ./workspaces:/srv/app/workspaces
-      - /var/run/docker.sock:/var/run/docker.sock
-    group_add:
-      - "${DOCKER_GID:-999}"
     depends_on:
       mongodb: { condition: service_healthy }
       redis: { condition: service_healthy }
   worker:
     build: ./backend
     command: celery -A app.tasks.celery_app:celery_app worker --loglevel=INFO --concurrency=2
-    healthcheck:
-      disable: true
+    healthcheck: { disable: true }
     restart: unless-stopped
     env_file: .env
     environment:
@@ -46,12 +42,15 @@ services:
       BACKEND_URL: http://backend:8000
     volumes:
       - ./workspaces:/srv/app/workspaces
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "${DOCKER_GID:?Set DOCKER_GID to the group ID reported by the Docker socket}"
     depends_on:
       mongodb: { condition: service_healthy }
       redis: { condition: service_healthy }
   scheduler:
     build: ./backend
-    command: celery -A app.tasks.celery_app:celery_app beat --loglevel=INFO
+    command: celery -A app.tasks.celery_app:celery_app beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule
     restart: unless-stopped
     env_file: .env
     environment:

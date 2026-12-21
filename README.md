@@ -1,4 +1,4 @@
-# Autonomous AI SEO Agent - Phase 2
+# Autonomous AI SEO Agent - Phase 3
 
 A self-hosted SEO workspace for website projects, respectful page crawling, evidence-backed technical checks, AEO/GEO content signals, keyword ideation, and saved audit reports. MongoDB stores application data, Redis brokers Celery work, and the Next.js dashboard reads everything from the FastAPI API.
 
@@ -15,6 +15,8 @@ A self-hosted SEO workspace for website projects, respectful page crawling, evid
 - Responsive dashboard pages for overview, projects, add website, audit reports, SEO issues, AEO, GEO, keyword research, and AI/general settings.
 - JSON and PDF report downloads.
 - Phase 2 source workspaces for safe ZIP extraction, GitHub clones on local branches, source-backed SEO analysis, reviewed fixes, sandbox checks, snapshots, rollback, and sanitized ZIP export.
+- Google Search Console OAuth connections with encrypted tokens, accessible property association, Search Analytics snapshots, URL Inspection, sitemap validation/submission, indexing issue detection, and AI recommendations.
+- Quota-aware Celery synchronization and monitoring schedules, plus a dedicated responsive Search Console dashboard.
 
 ## Architecture
 
@@ -56,6 +58,13 @@ Important variables:
 | `CRAWLER_MAX_PAGES`, `CRAWLER_TIMEOUT`, `CRAWLER_DELAY`, `CRAWLER_MAX_CONCURRENCY` | Respectful crawler limits |
 | `CRAWLER_USER_AGENT` | Crawler identity used for robots.txt checks |
 | `NEXT_PUBLIC_API_URL` | Browser-visible API origin, default `http://localhost:8000/api` |
+| `GOOGLE_OAUTH_ENABLED` | Enables the backend Google OAuth connection flow |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth web application credentials; backend only |
+| `GOOGLE_REDIRECT_URI` | Must exactly match the Google OAuth client redirect URI |
+| `GOOGLE_TOKEN_ENCRYPTION_KEY` | Fernet key used to encrypt access and refresh tokens at rest |
+| `GOOGLE_API_TIMEOUT` | Timeout in seconds for Google and sitemap validation requests |
+| `GOOGLE_INSPECTION_MIN_INTERVAL_MS` | Shared minimum delay for URL Inspection calls |
+| `GOOGLE_INSPECTION_DAILY_LIMIT` | Conservative shared daily cap for URL Inspection calls per property |
 
 Gemini is accessed by the backend only. AI provider status endpoints expose whether a key is configured, never the key itself. Provider responses and logs do not include credentials. Source content and prompts receive common secret-pattern redaction before an AI request.
 
@@ -107,6 +116,16 @@ cd backend
 celery -A app.tasks.celery_app:celery_app worker --loglevel=INFO --concurrency=2
 ```
 
+### Celery scheduler
+
+Run this as a separate process for scheduled Search Console monitoring:
+
+```powershell
+cd backend
+.\.venv\Scripts\Activate.ps1
+celery -A app.tasks.celery_app:celery_app beat --loglevel=INFO
+```
+
 ### Frontend
 
 ```powershell
@@ -115,7 +134,7 @@ npm install
 npm run dev
 ```
 
-The API startup pings MongoDB and initializes Beanie collections/indexes. If MongoDB is unavailable, startup fails clearly instead of showing sample data. Background crawl/audit/keyword operations require Redis and a running worker.
+The API startup pings MongoDB and initializes Beanie collections/indexes. If MongoDB is unavailable, startup fails clearly instead of showing sample data. Background crawl/audit/keyword and Search Console operations require Redis and a running worker. Docker Compose starts a separate Celery Beat scheduler for monitoring dispatch.
 
 ## API overview
 
@@ -133,6 +152,14 @@ Swagger provides request and response schemas and interactive documentation.
 | Focused agents | `POST /api/projects/{project_id}/agents/{aeo|geo|recommendations|report}` |
 | AI/settings | `GET /api/ai/status`, `GET /api/ai/providers`, `POST /api/ai/test-connection`, `GET /api/settings` |
 | Task polling | `GET /api/tasks/{task_id}` |
+| Search Console OAuth | `GET /api/search-console/oauth/authorize`, `GET /api/search-console/oauth/callback`, `GET /api/search-console/status`, `POST /api/search-console/disconnect/{connection_id}` |
+| Properties | `GET /api/search-console/connections/{connection_id}/properties`, `GET/PUT /api/search-console/projects/{project_id}/property` |
+| Performance | `GET /api/search-console/projects/{project_id}/performance`, `POST /api/search-console/projects/{project_id}/performance/sync` |
+| URL Inspection | `POST /api/search-console/projects/{project_id}/inspect`, `GET /api/search-console/projects/{project_id}/inspections`, `GET /api/search-console/jobs/{job_id}` |
+| Sitemaps | `GET /api/search-console/projects/{project_id}/sitemaps`, `POST /api/search-console/projects/{project_id}/sitemaps/sync`, `POST /api/search-console/projects/{project_id}/sitemaps/submit`, `GET /api/search-console/projects/{project_id}/sitemap-submissions` |
+| Indexing / AI / keywords | `GET /api/search-console/projects/{project_id}/issues`, `GET/POST /api/search-console/projects/{project_id}/recommendations`, `GET /api/search-console/projects/{project_id}/keyword-opportunities` |
+| Monitoring | `GET/PUT /api/search-console/projects/{project_id}/monitoring` |
+| Search Console to Phase 2 fixes | `POST /api/search-console/projects/{project_id}/issues/{issue_id}/code-fix` |
 | Source upload/workspaces | `POST /api/source/upload`, `GET /api/source/{workspace_id}`, `GET /api/source/{workspace_id}/files`, `POST /api/source/{workspace_id}/analyze`, `GET /api/source/{workspace_id}/summary` |
 | GitHub | `POST /api/github/repositories/validate`, `POST /api/github/repositories/clone`, `GET /api/github/repositories`, `POST /api/github/repositories/{repository_id}/local-branch` |
 | Code fixes | `POST /api/source/{workspace_id}/fixes/generate`, `GET /api/fixes/{job_id}`, `GET /api/fixes/{job_id}/diff`, `POST /api/fixes/{job_id}/approve`, `POST /api/fixes/{job_id}/reject`, `POST /api/fixes/{job_id}/apply`, `POST /api/fixes/{job_id}/regenerate`, `POST /api/fixes/{job_id}/rollback` |
@@ -156,7 +183,7 @@ npm run lint
 npm run build
 ```
 
-Unit tests cover URL validation/normalization, same-host redirects, metadata extraction, duplicate metadata and SEO rules, AEO/GEO analysis, secret redaction, JSON parsing, Ollama requests, and provider fallback. External sites and providers are mocked where practical.
+Unit tests cover URL validation/normalization, same-host redirects, metadata extraction, duplicate metadata and SEO rules, AEO/GEO analysis, secret redaction, JSON parsing, Ollama requests, provider fallback, Search Console property matching, date filters, Google inspection mapping, sitemap XML validation, OAuth scope construction, encrypted token storage, and signed session cookies. External sites and providers are mocked where practical.
 
 Phase 2 source safety tests cover ZIP traversal, symlinks, expanded-size limits, GitHub URL and local-branch behavior, source analysis, export secret filtering, and sandbox command restrictions. GitHub clone behavior is mocked in tests; automated tests never clone or execute a real repository.
 
@@ -186,15 +213,35 @@ The source workspace page shows persisted analysis, suggestion and apply states 
 | `SANDBOX_ENABLED` | Enables or disables Docker sandbox execution |
 | `SANDBOX_CPU_LIMIT`, `SANDBOX_MEMORY_LIMIT`, `SANDBOX_TIMEOUT_SECONDS` | Per-container resource and time bounds |
 | `SANDBOX_NETWORK_ENABLED` | Network is disabled by default; enable only for a deliberate check |
-| `DOCKER_GID` | Docker socket group ID for the API container on Linux Compose hosts |
+| `DOCKER_GID` | Required supplementary group ID for the Docker socket in the Celery worker container |
 
-Compose mounts the Docker socket into the backend API controller so it can create and remove fixed sandbox containers. It is not mounted into Celery workers or sandbox containers. For local runs outside Compose, the API process needs Docker CLI and daemon access. Official Node, Python, and PHP images are pulled on a first sandbox run when absent.
+Compose mounts the Docker socket only into the Celery worker. Set `DOCKER_GID` in the root `.env` to the group ID reported by `stat -c %g /var/run/docker.sock` on the Docker host before starting Compose. The API does not mount the socket. Official Node, Python, and PHP images are pulled on a first sandbox run when absent.
 
-ZIP extraction, GitHub cloning, source analysis, fix generation/application, and export use the existing Celery worker. A Celery dispatch task asks the authenticated backend controller to start the Docker check; the Celery worker itself does not access Docker. `SandboxRun` and `BuildResult` documents retain run state and command results.
+ZIP extraction, GitHub cloning, source analysis, fix generation/application, export, and Docker sandbox execution use the existing Celery worker. The API validates and enqueues a sandbox run; the worker atomically claims the queued run and calls the sandbox service directly. `SandboxRun`, `BuildResult`, fix status, task status, and fix history are persisted by the worker. The `/api/health` response reports worker-side Docker CLI/daemon/socket status.
 
 MongoDB adds `source_workspaces`, `source_files`, `github_repositories`, `fix_jobs`, `fix_suggestions`, `file_changes`, `sandbox_runs`, `build_results`, `code_snapshots`, and `fix_history` collections.
 
-The current app is self-hosted and has no authentication or multi-tenant ownership layer. Project IDs scope workspaces inside that existing single-user model. Keep it in a trusted local environment; authenticated teams remain future work.
+### Phase 3 Google Search Console setup
+
+1. Create or choose a Google Cloud project and enable the [Google Search Console API](https://console.cloud.google.com/apis/library/searchconsole.googleapis.com).
+2. Configure the OAuth consent screen. Add authorized test users while the consent app is in testing.
+3. Create an OAuth client ID for a Web application. Add this exact redirect URI: `http://localhost:8000/api/search-console/oauth/callback` (or your deployed backend callback URL).
+4. Set `GOOGLE_OAUTH_ENABLED=true`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` in the backend environment. Generate an encryption key with:
+
+   ```powershell
+   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+   ```
+
+   Store the output in `GOOGLE_TOKEN_ENCRYPTION_KEY`. Keep it stable; changing it makes existing encrypted tokens unreadable. Do not put Google credentials in the frontend environment.
+
+5. Restart the backend and open **Google Search Console** in the dashboard. Connect an account that already has access to the target property, then choose a property returned by Google. The app never marks a manually typed URL as verified.
+6. Search performance and URL Inspection use the read-only `webmasters.readonly` scope. Inspect one URL or a controlled batch of discovered pages.
+7. To submit a sitemap, choose **Authorize sitemap submission**. This asks Google for the broader `webmasters` scope only at that step. Submission is validated and recorded, but it does not guarantee indexing.
+8. Configure a monitoring frequency in the dashboard. The Celery Beat scheduler must run; Compose starts it as the `scheduler` service.
+
+The backend uses a signed, HTTP-only Google session cookie for Search Console data, with user-scoped OAuth connections and project-property associations. The rest of the existing self-hosted Phase 1/2 API still has no general user login/ownership layer. Keep the app in a trusted workspace until that broader layer is added.
+
+The integration uses Google's [Sites API](https://developers.google.com/webmaster-tools/v1/sites/list), [Search Analytics API](https://developers.google.com/webmaster-tools/v1/searchanalytics/query), [URL Inspection API](https://developers.google.com/webmaster-tools/v1/urlInspection.index/inspect), and [Sitemaps API](https://developers.google.com/webmaster-tools/v1/sitemaps/list). Search Analytics can omit rows and reports can be delayed. URL Inspection reads Google's known index version and does not request live indexing. External keyword volume, CPC, and difficulty are not supplied by Search Console.
 
 Private GitHub access currently uses `GITHUB_TOKEN` with read-only access to the selected repository. The GitHub App variables are reserved for a future installation-based credential flow.
 
@@ -218,20 +265,23 @@ Private GitHub access currently uses `GITHUB_TOKEN` with read-only access to the
 - **Ollama unavailable from Compose:** use `host.docker.internal` as the base URL on Windows/macOS and verify the selected model has been pulled.
 - **Page blocked by crawler:** private, loopback, local, metadata, and non-HTTP destinations are rejected. Redirects outside the configured project host are blocked. The crawler honors robots.txt disallows and applicable crawl-delay values.
 - **JavaScript page stays thin:** confirm Playwright Chromium is installed in the backend image/environment. External host scripts are blocked by the same-host browser boundary.
-- **Sitemap issue:** the initial audit checks the conventional `/sitemap.xml` location for valid sitemap XML. Custom sitemap locations are not discovered yet.
+- **Google authorization fails:** check that the callback URI exactly matches the OAuth web client, that the Search Console API is enabled, and that the consent screen allows this user. A revoked or expired connection needs to be connected again.
+- **No Search Console properties appear:** the Google account must already have permission in Search Console. The integration only lists properties returned by Google.
+- **Sitemap submission is unavailable:** reconnect and grant the broader Search Console scope; the account also needs a suitable property permission. Fix sitemap validation errors before retrying.
+- **Monitoring does not run:** confirm both the Celery worker and scheduler/Beat process are healthy and Redis is reachable.
 
 ## Current limitations
 
-- There is no user authentication or multi-tenant ownership layer yet; the initial workspace is a single self-hosted workspace.
+- General user authentication for the Phase 1/2 APIs is not implemented. Search Console data uses Google OAuth sessions and user-scoped records; existing project and source-code endpoints remain in the single-workspace model.
 - Keyword suggestions are ideation only and have no live metrics provider.
 - The crawler uses exact host matching and only checks same-host internal links that it actually crawled. External link status checks are not run.
 - DNS destinations are validated before HTTP/browser requests and at redirects; the implementation does not pin the resolved IP to the network connection, so DNS rebinding is a residual transport-level risk.
 - Browser rendering is an optional fallback and blocks off-host subresources. Highly distributed sites may need a future authorized-domain configuration.
-- Robots and sitemap checks use `robots.txt` and the conventional `/sitemap.xml` path. Sitemap files referenced at custom locations are not parsed.
+- Sitemap discovery reads `robots.txt` references and `/sitemap.xml`, with bounded validation and sitemap-index parsing. Validation records only the first 5,000 sitemap URLs for local comparisons.
 - SEO/AEO/GEO checks are transparent heuristics and do not guarantee search ranking, answer selection, AI citations, or traffic.
 - PDF layout is a compact summary of the saved report and first 100 findings.
 
 ## Remaining product boundaries
 
-Authentication/teams, scheduled audits, rank tracking, live keyword metric integrations, third-party Search Console/Analytics ingestion, and deployment automation remain future work. Source-level re-audit checks saved code and does not change or redeploy the production website.
+Authentication/teams across the existing project and source APIs, scheduled full website crawls, rank tracking, paid keyword metrics, and deployment automation remain future work. Search Console monitoring synchronizes performance, sitemap status, and a capped batch of stale inspections. Source-level re-audit checks saved code and does not change or redeploy the production website.
 
