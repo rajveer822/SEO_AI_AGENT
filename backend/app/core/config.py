@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     google_token_encryption_key: str = ""
     google_api_timeout: int = 20
     google_inspection_min_interval_ms: int = 150
+    google_inspection_daily_limit: int = 1500
     sandbox_enabled: bool = True
     sandbox_cpu_limit: float = 2
     sandbox_memory_limit: str = "2048m"

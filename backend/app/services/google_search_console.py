@@ -93,7 +93,7 @@ def session_user_id(cookie: str | None) -> str | None:
         return None
 
 
-def authorization_uri(state: str, scopes: list[str]) -> str:
+def authorization_uri(state: str, scopes: list[str], login_hint: str | None = None) -> str:
     params = {
         "client_id": settings.google_client_id,
         "redirect_uri": settings.google_redirect_uri,
@@ -104,6 +104,8 @@ def authorization_uri(state: str, scopes: list[str]) -> str:
         "state": state,
         "prompt": "select_account",
     }
+    if login_hint:
+        params["login_hint"] = login_hint
     return "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params)
 
 
@@ -192,12 +194,24 @@ async def access_token(connection: GoogleConnection) -> str:
 async def _inspection_slot(site_url: str):
     """Share a conservative per-property inspection throttle across API and Celery processes."""
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
-    lock_key = "gsc:url-inspection:" + hashlib.sha256(site_url.encode()).hexdigest()
+    site_hash = hashlib.sha256(site_url.encode()).hexdigest()
+    lock_key = "gsc:url-inspection:" + site_hash
     token = secrets.token_hex(16)
     try:
-        while not await redis.set(lock_key, token, nx=True, px=15000):
+        while not await redis.set(lock_key, token, nx=True, px=30000):
             await asyncio.sleep(0.1)
+        day_key = f"gsc:url-inspection:quota:{site_hash}:{now().date().isoformat()}"
+        used = await redis.incr(day_key)
+        if used == 1:
+            await redis.expire(day_key, 90000)
+        if used > max(1, settings.google_inspection_daily_limit):
+            await redis.decr(day_key)
+            await _release_slot(redis, lock_key, token)
+            raise GoogleAPIError(429, "The configured daily URL Inspection quota has been reached. Try again after the quota window resets.")
         await asyncio.sleep(max(0, settings.google_inspection_min_interval_ms) / 1000)
+    except GoogleAPIError:
+        await redis.aclose()
+        raise
     except Exception as exc:
         await redis.aclose()
         raise GoogleAPIError(503, "Search Console inspection is temporarily unavailable because its shared quota guard could not be reached.") from exc

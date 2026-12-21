@@ -127,8 +127,9 @@ def oauth_redirect(url: str) -> RedirectResponse:
 
 
 @router.get("/oauth/authorize")
-async def authorize_google(request: Request, project_id: str | None = None,
+async def authorize_google(project_id: str | None = None,
                            sitemap_write: bool = False,
+                           connection_id: str | None = None,
                            session: str | None = Cookie(default=None, alias=COOKIE_NAME)):
     require_google_config()
     user_id = session_user_id(session)
@@ -138,13 +139,18 @@ async def authorize_google(request: Request, project_id: str | None = None,
             user_id = None
     if project_id:
         await require_project(project_id)
+    login_hint = None
+    if connection_id:
+        if not user_id:
+            raise HTTPException(401, "Connect a Google account before requesting broader sitemap permission.")
+        login_hint = (await require_connection(user_id, connection_id)).email
     scopes = [READ_SCOPE] + ([WRITE_SCOPE] if sitemap_write else [])
     state = uuid.uuid4().hex + uuid.uuid4().hex
     document = GoogleOAuthState(state_hash=hash_state(state), user_id=user_id,
                                 project_id=project_id, purpose="connect" if user_id else "login",
                                 scopes=scopes, expires_at=now() + timedelta(minutes=10))
     await document.insert()
-    response = RedirectResponse(authorization_uri(state, scopes), status_code=302)
+    response = RedirectResponse(authorization_uri(state, scopes, login_hint=login_hint), status_code=302)
     response.set_cookie("seo_gsc_oauth_state", state, httponly=True,
                         secure=settings.app_env.lower() not in {"development", "local", "test"},
                         samesite="lax", max_age=600, path="/api/search-console/oauth/callback")
@@ -233,7 +239,7 @@ async def disconnect(connection_id: str, session: str | None = Cookie(default=No
     connection = await require_connection(str(user.id), connection_id)
     try:
         await revoke_connection(connection)
-    except GoogleAPIError:
+    except Exception:
         # Remove the locally held credentials even if Google's revocation endpoint is unavailable.
         pass
     await ProjectSearchConsole.find(ProjectSearchConsole.user_id == str(user.id),
@@ -338,6 +344,10 @@ async def performance(project_id: str, period: str = Query("28d", pattern="^(7d|
 async def queue_performance_sync(project_id: str, session: str | None = Cookie(default=None, alias=COOKIE_NAME)):
     user = await current_user(session)
     project, _, _ = await require_association(str(user.id), project_id)
+    active = await GoogleSyncJob.find(GoogleSyncJob.user_id == str(user.id), GoogleSyncJob.project_id == project_id,
+                                      GoogleSyncJob.job_type == "performance").sort("-created_at").first_or_none()
+    if active and active.status in {"queued", "running"}:
+        return job_out(active)
     job = GoogleSyncJob(job_id=str(uuid.uuid4()), user_id=str(user.id), project_id=str(project.id), job_type="performance")
     await job.insert()
     try:
@@ -356,7 +366,9 @@ async def inspect(project_id: str, payload: InspectionRequest,
     project, association, connection = await require_association(str(user.id), project_id)
     urls = list(dict.fromkeys(payload.urls))
     if not urls:
-        pages = await CrawledPage.find(CrawledPage.project_id == project_id).sort("-crawled_at").limit(100).to_list()
+        crawl = await CrawlRun.find(CrawlRun.project_id == project_id, CrawlRun.status == "completed").sort("-completed_at").first_or_none()
+        pages = (await CrawledPage.find(CrawledPage.project_id == project_id, CrawledPage.crawl_id == str(crawl.id))
+                 .sort("-crawled_at").limit(100).to_list()) if crawl else []
         urls = list(dict.fromkeys(item.url for item in pages))
     if not urls:
         raise HTTPException(409, "Run a website crawl before inspecting discovered URLs.")
@@ -369,6 +381,10 @@ async def inspect(project_id: str, payload: InspectionRequest,
         except Exception as exc:
             code, message = normalize_google_error(exc)
             raise HTTPException(code, message) from exc
+    active = await GoogleSyncJob.find(GoogleSyncJob.user_id == str(user.id), GoogleSyncJob.project_id == project_id,
+                                      GoogleSyncJob.job_type == "url_inspection").sort("-created_at").first_or_none()
+    if active and active.status in {"queued", "running"}:
+        return {"status": "queued", **job_out(active)}
     job = GoogleSyncJob(job_id=str(uuid.uuid4()), user_id=str(user.id), project_id=project_id,
                         job_type="url_inspection", total=min(len(urls), 100))
     await job.insert()
@@ -396,8 +412,14 @@ async def list_inspections(project_id: str, limit: int = Query(100, ge=1, le=500
     for item in latest:
         counts[item.status] = counts.get(item.status, 0) + 1
     counts["total_inspected"] = len(latest)
+    crawl = await CrawlRun.find(CrawlRun.project_id == project_id, CrawlRun.status == "completed").sort("-completed_at").first_or_none()
+    current_pages = (await CrawledPage.find(CrawledPage.project_id == project_id,
+                                            CrawledPage.crawl_id == str(crawl.id)).to_list()) if crawl else []
+    discovered = len({item.url for item in current_pages})
+    discovered_inspected = len({item.url for item in current_pages} & set(latest_by_url))
     return {"items": [inspection_out(item) for item in latest[offset:offset + limit]],
             "total_inspected_urls": len(latest), "status_counts": counts,
+            "discovered_urls": discovered, "discovered_inspected_urls": discovered_inspected,
             "limit": limit, "offset": offset}
 
 
@@ -421,6 +443,10 @@ async def list_sitemaps(project_id: str, refresh: bool = False,
 async def queue_sitemap_sync(project_id: str, session: str | None = Cookie(default=None, alias=COOKIE_NAME)):
     user = await current_user(session)
     project, _, _ = await require_association(str(user.id), project_id)
+    active = await GoogleSyncJob.find(GoogleSyncJob.user_id == str(user.id), GoogleSyncJob.project_id == project_id,
+                                      GoogleSyncJob.job_type == "sitemaps").sort("-created_at").first_or_none()
+    if active and active.status in {"queued", "running"}:
+        return job_out(active)
     job = GoogleSyncJob(job_id=str(uuid.uuid4()), user_id=str(user.id), project_id=str(project.id), job_type="sitemaps")
     await job.insert()
     try:
@@ -564,9 +590,14 @@ async def monitoring_status(project_id: str, session: str | None = Cookie(defaul
     config = await MonitoringConfiguration.find_one(MonitoringConfiguration.user_id == str(user.id),
                                                      MonitoringConfiguration.project_id == project_id)
     jobs = await GoogleSyncJob.find(GoogleSyncJob.user_id == str(user.id), GoogleSyncJob.project_id == project_id).sort("-created_at").limit(10).to_list()
+    crawl_jobs = await AgentTask.find(AgentTask.project_id == project_id,
+                                      AgentTask.task_type == "scheduled_crawl").sort("-created_at").limit(5).to_list()
     crawl = await CrawlRun.find(CrawlRun.project_id == project_id, CrawlRun.status == "completed").sort("-completed_at").first_or_none()
     return {"configuration": record_out(config) if config else None,
             "jobs": [job_out(item) for item in jobs],
+            "crawl_jobs": [{"task_id": item.task_id, "status": item.status, "message": item.message,
+                            "error": item.error, "created_at": item.created_at, "updated_at": item.updated_at}
+                           for item in crawl_jobs],
             "last_successful_crawl": crawl.completed_at if crawl else None}
 
 

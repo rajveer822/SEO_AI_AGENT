@@ -6,13 +6,19 @@ from pathlib import Path
 import httpx
 
 from app.agents.ai import ai_manager
+from app.agents.ai import redact_sensitive
 from app.core.config import settings
 from app.database.connection import close_database, connect_database
 from app.models.documents import (AgentTask, AuditIssue, CodeSnapshot, FileChange, FixHistory,
-                                  FixJob, FixSuggestion, GithubRepository, SourceFile, SourceWorkspace)
-from app.services import source_code
+                                  BuildResult, FixJob, FixSuggestion, GithubRepository, SandboxRun, SourceFile, SourceWorkspace)
+from app.services import sandbox, source_code
 from app.services.audit import set_task
 from app.tasks.celery_app import celery_app
+
+
+@celery_app.task(name="source.docker.status")
+def docker_status_job():
+    return sandbox.docker_status()
 
 
 async def run_connected(operation):
@@ -339,34 +345,53 @@ def export_source_job(workspace_id: str, task_id: str, project_id: str):
 @celery_app.task(name="source.sandbox.dispatch")
 def dispatch_sandbox_job(run_id: str, task_id: str, project_id: str):
     async def operation():
-        from app.models.documents import SandboxRun
         task = await running_task(task_id, project_id, "Dispatching isolated Docker sandbox")
         run = await SandboxRun.get(run_id)
         if not run:
             await set_task(task, "failed", task.progress, "Sandbox run no longer exists", error="Sandbox run no longer exists")
             raise ValueError("Sandbox run no longer exists")
-        try:
-            response = await asyncio.to_thread(
-                httpx.post,
-                f"{settings.backend_url.rstrip('/')}/api/internal/sandbox/{run_id}/execute",
-                headers={"X-Sandbox-Dispatch-Key": settings.app_secret_key},
-                timeout=15.0,
-                trust_env=False,
-            )
-            if response.status_code != 202:
-                run.status, run.error = "failed", "Sandbox controller did not accept the run"
-                run.completed_at = datetime.now(timezone.utc)
-                await run.save()
-                await set_task(task, "failed", task.progress, "Sandbox controller rejected the run", error=run.error)
-                raise ValueError("Sandbox controller did not accept the run")
-            await set_task(task, "completed", 100, "Sandbox execution started", run_id)
+        if run.status != "queued":
             return run_id
-        except Exception:
-            if run.status == "queued":
-                run.status, run.error = "failed", "Sandbox dispatch failed"
-                run.completed_at = datetime.now(timezone.utc)
-                await run.save()
-            if task.status != "failed":
-                await set_task(task, "failed", task.progress, "Sandbox dispatch failed", error="Sandbox dispatch failed")
-            raise
+        claim = await SandboxRun.get_pymongo_collection().update_one(
+            {"_id": run.id, "status": "queued"}, {"$set": {"status": "running"}})
+        if claim.modified_count != 1:
+            return run_id
+        workspace = None
+        job = None
+        try:
+            workspace = await SourceWorkspace.get(run.workspace_id)
+            job = await FixJob.find_one(FixJob.job_id == run.job_id)
+            if not workspace or not job:
+                raise ValueError("Source workspace or fix job no longer exists")
+            job.status = "testing"
+            await job.save()
+            result = await asyncio.to_thread(sandbox.execute_sandbox, Path(workspace.root_path), workspace.project_type)
+            run.status = result["status"]
+            run.commands = [entry["command"] for entry in result["results"]]
+            run.output = redact_sensitive("\n\n".join(f"$ {entry['command']} (exit {entry['exit_code']})\n{entry['output']}" for entry in result["results"]))[-50000:]
+            run.exit_code, run.duration_seconds = result["exit_code"], result["duration_seconds"]
+            for entry in result["results"]:
+                await BuildResult(project_id=run.project_id, workspace_id=run.workspace_id, job_id=run.job_id,
+                    command=entry["command"], exit_code=entry["exit_code"], output=redact_sensitive(entry["output"]),
+                    duration_seconds=entry["duration_seconds"], status="not_run" if entry["exit_code"] is None else ("passed" if entry["exit_code"] == 0 else "failed")).insert()
+            job.test_results = [{**entry, "output": redact_sensitive(entry["output"])} for entry in result["results"]]
+            job.status = "completed" if run.status == "completed" else "failed"
+            job.error = None if run.status == "completed" else "One or more sandbox checks failed"
+        except Exception as exc:
+            run.status, run.error = "failed", str(exc)[:500]
+            if job:
+                job.status, job.error = "failed", str(exc)[:300]
+        finally:
+            run.completed_at = datetime.now(timezone.utc)
+            await run.save()
+            if job:
+                job.updated_at = datetime.now(timezone.utc)
+                await job.save()
+            await FixHistory(project_id=run.project_id, workspace_id=run.workspace_id, job_id=run.job_id,
+                event="sandbox_completed", details={"sandbox_run_id": str(run.id), "status": run.status,
+                "exit_code": run.exit_code}).insert()
+            await set_task(task, "completed" if run.status == "completed" else "failed", 100,
+                "Sandbox execution completed" if run.status == "completed" else "Sandbox execution failed", run_id,
+                error=run.error if run.status == "failed" else None)
+        return run_id
     return asyncio.run(run_connected(operation))

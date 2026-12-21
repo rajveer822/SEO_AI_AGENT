@@ -19,6 +19,25 @@ class SandboxUnavailable(RuntimeError):
     pass
 
 
+def docker_status() -> dict[str, str]:
+    docker = shutil.which("docker") or shutil.which("docker.exe")
+    if not docker:
+        return {"status": "cli_missing", "message": "Docker CLI is missing from the Celery worker image. Rebuild the worker image."}
+    try:
+        ping = subprocess.run([docker, "info", "--format", "{{.ServerVersion}}"], capture_output=True,
+                              text=True, timeout=5, check=False)
+    except PermissionError:
+        return {"status": "permission_denied", "message": "The worker cannot access /var/run/docker.sock. Set DOCKER_GID to the socket group and recreate the worker."}
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        return {"status": "daemon_unavailable", "message": f"Docker daemon did not respond: {exc.__class__.__name__}"}
+    if ping.returncode == 0:
+        return {"status": "operational", "message": "Docker CLI and daemon are available to the Celery worker."}
+    detail = (ping.stderr or ping.stdout or "").lower()
+    if "permission denied" in detail or "access is denied" in detail:
+        return {"status": "permission_denied", "message": "The worker cannot access /var/run/docker.sock. Set DOCKER_GID to the socket group and recreate the worker."}
+    return {"status": "daemon_unavailable", "message": "Docker daemon is unavailable to the Celery worker. Check the socket mount and daemon health."}
+
+
 def container_create_args(docker: str, name: str, image: str, command: list[str]) -> list[str]:
     memory = settings.sandbox_memory_limit.strip()
     match = re.fullmatch(r"([1-9][0-9]*)(m|g)", memory, flags=re.I)
@@ -111,13 +130,10 @@ def execute_sandbox(root: Path, project_type: str) -> dict[str, Any]:
     outputs = []
     total_exit = 0
     container_ids: list[str] = []
+    status = docker_status()
+    if status["status"] != "operational":
+        raise SandboxUnavailable(status["message"])
     docker = shutil.which("docker") or shutil.which("docker.exe")
-    if not docker:
-        raise SandboxUnavailable("Docker CLI is unavailable to the backend API")
-    ping = subprocess.run([docker, "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True,
-                          timeout=min(timeout, 10), check=False)
-    if ping.returncode:
-        raise SandboxUnavailable("Docker daemon is unavailable to the backend API")
     image_check = subprocess.run([docker, "image", "inspect", image], capture_output=True, text=True,
                                  timeout=10, check=False)
     if image_check.returncode:

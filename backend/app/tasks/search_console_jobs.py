@@ -5,13 +5,14 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from bson import ObjectId
 from redis.asyncio import Redis
 
 from app.core.config import settings
 from app.database.connection import close_database, connect_database
 from app.models.documents import (
-    GoogleConnection, GoogleSyncJob, IndexingIssue, MonitoringConfiguration,
-    Project, ProjectSearchConsole, URLInspection, CrawledPage,
+    AgentTask, CrawlRun, CrawledPage, GoogleConnection, GoogleSyncJob, IndexingIssue,
+    MonitoringConfiguration, Project, ProjectSearchConsole, URLInspection,
 )
 from app.services.google_search_console import GoogleAPIError
 from app.services.search_console import (
@@ -38,8 +39,9 @@ async def _owned_context(job: GoogleSyncJob):
     project = await Project.get(job.project_id)
     association = await ProjectSearchConsole.find_one(ProjectSearchConsole.user_id == job.user_id,
                                                       ProjectSearchConsole.project_id == job.project_id)
-    connection = await GoogleConnection.find_one(GoogleConnection.id == association.connection_id,
-                                                 GoogleConnection.user_id == job.user_id) if association else None
+    connection = (await GoogleConnection.find_one(GoogleConnection.id == ObjectId(association.connection_id),
+                                                  GoogleConnection.user_id == job.user_id)
+                  if association and ObjectId.is_valid(association.connection_id) else None)
     if not project or not association or not connection:
         raise ValueError("The Search Console project connection is unavailable. Reconnect or select a property.")
     return project, association, connection
@@ -61,7 +63,10 @@ async def _perform_sync(job: GoogleSyncJob, kind: str = "all"):
     if kind == "all":
         now = utcnow()
         stale_before = now - timedelta(days=6)
-        pages = await CrawledPage.find(CrawledPage.project_id == job.project_id).sort("-crawled_at").limit(1000).to_list()
+        latest_crawl = await CrawlRun.find(CrawlRun.project_id == job.project_id,
+                                           CrawlRun.status == "completed").sort("-completed_at").first_or_none()
+        pages = (await CrawledPage.find(CrawledPage.project_id == job.project_id,
+                                        CrawledPage.crawl_id == str(latest_crawl.id)).sort("-crawled_at").limit(1000).to_list()) if latest_crawl else []
         candidates, seen = [], set()
         for page in pages:
             if page.url not in seen:
@@ -208,6 +213,26 @@ def monitoring_dispatch_job():
                     config.last_error = "Task queue unavailable"
                     config.lease_until = None
                     config.next_sync_at = now + timedelta(minutes=15)
+                    await config.save()
+                    continue
+                active_crawl = await AgentTask.find(AgentTask.project_id == config.project_id,
+                                                    AgentTask.task_type == "scheduled_crawl").sort("-created_at").first_or_none()
+                if active_crawl and active_crawl.status in {"pending", "running"}:
+                    continue
+                crawl_task = AgentTask(task_id=str(uuid.uuid4()), project_id=config.project_id,
+                                       task_type="scheduled_crawl")
+                await crawl_task.insert()
+                from app.tasks.jobs import crawl_job
+                try:
+                    crawl_job.apply_async(args=[config.project_id, crawl_task.task_id], task_id=crawl_task.task_id)
+                except Exception:
+                    crawl_task.status = "failed"
+                    crawl_task.error = "Task queue unavailable"
+                    crawl_task.message = "Scheduled crawl could not be queued"
+                    crawl_task.updated_at = utcnow()
+                    await crawl_task.save()
+                    config.last_error = "Scheduled website crawl could not be queued"
+                    config.updated_at = utcnow()
                     await config.save()
             return scheduled
         finally:

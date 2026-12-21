@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import difflib
-import hmac
 import io
 import shutil
 import uuid
@@ -13,7 +12,7 @@ from xml.sax.saxutils import escape
 
 from bson import ObjectId
 from app.agents.ai import redact_sensitive
-from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from reportlab.lib import colors
@@ -24,9 +23,9 @@ from reportlab.lib.units import inch
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from app.core.config import settings
-from app.models.documents import (AgentTask, BuildResult, CodeSnapshot, FileChange, FixHistory, FixJob,
+from app.models.documents import (AgentTask, CodeSnapshot, FileChange, FixHistory, FixJob,
                                   FixSuggestion, GithubRepository, Project, SandboxRun, SourceFile, SourceWorkspace)
-from app.services import sandbox, source_code
+from app.services import source_code
 from app.tasks.source_jobs import (analyze_source_job, apply_source_fixes_job, clone_source_job,
                                    dispatch_sandbox_job, export_source_job, extract_source_job,
                                    generate_source_fixes_job)
@@ -348,55 +347,6 @@ def render_fix_report_pdf(summary: dict[str, Any]) -> bytes:
         story.extend(_report_paragraph(f"• {warning}", styles["ReportSmall"]) for warning in summary["warnings"])
     document.build(story)
     return buffer.getvalue()
-
-
-async def run_sandbox(run_id: str) -> None:
-    run = await SandboxRun.get(run_id)
-    if not run:
-        return
-    try:
-        workspace = await SourceWorkspace.get(run.workspace_id)
-        job = await FixJob.find_one(FixJob.job_id == run.job_id)
-        if not workspace or not job:
-            run.status, run.error = "failed", "Source workspace or fix job no longer exists"
-            run.completed_at = now()
-            await run.save()
-            return
-        run.status = "running"
-        await run.save()
-        job.status = "testing"
-        await job.save()
-        try:
-            result = await asyncio.to_thread(sandbox.execute_sandbox, Path(workspace.root_path), workspace.project_type)
-            run.status = result["status"]
-            run.commands = [entry["command"] for entry in result["results"]]
-            run.output = redact_sensitive("\n\n".join(f"$ {entry['command']} (exit {entry['exit_code']})\n{entry['output']}" for entry in result["results"]))[-50000:]
-            run.exit_code = result["exit_code"]
-            run.duration_seconds = result["duration_seconds"]
-            for entry in result["results"]:
-                safe_output = redact_sensitive(entry["output"])
-                build = BuildResult(project_id=run.project_id, workspace_id=run.workspace_id, job_id=run.job_id,
-                                    command=entry["command"], exit_code=entry["exit_code"], output=safe_output,
-                                    duration_seconds=entry["duration_seconds"],
-                                    status="not_run" if entry["exit_code"] is None else ("passed" if entry["exit_code"] == 0 else "failed"))
-                await build.insert()
-            job.test_results = [{**entry, "output": redact_sensitive(entry["output"])} for entry in result["results"]]
-            job.status = "completed" if run.status == "completed" else "failed"
-            job.error = None if run.status == "completed" else "One or more sandbox checks failed"
-        except Exception as exc:
-            run.status, run.error = "failed", str(exc)[:500]
-            job.status, job.error = "failed", str(exc)[:300]
-        run.completed_at = now()
-        job.updated_at = now()
-        await run.save()
-        await job.save()
-        await FixHistory(project_id=run.project_id, workspace_id=run.workspace_id, job_id=run.job_id,
-                         event="sandbox_completed", details={"sandbox_run_id": str(run.id), "status": run.status,
-                                                              "exit_code": run.exit_code}).insert()
-    except Exception as exc:
-        run.status, run.error = "failed", str(exc)[:500]
-        run.completed_at = now()
-        await run.save()
 
 
 @router.post("/source/upload", status_code=202)
@@ -842,22 +792,6 @@ async def run_job_sandbox(job_id: str):
         await run.save()
         raise
     return {"run_id": str(run.id), "status": run.status, "workspace_id": str(workspace.id), "task": task_out(task)}
-
-
-@router.post("/internal/sandbox/{run_id}/execute", status_code=202, include_in_schema=False)
-async def dispatch_sandbox_execution(run_id: str, background_tasks: BackgroundTasks,
-                                     x_sandbox_dispatch_key: str | None = Header(default=None)):
-    if not x_sandbox_dispatch_key or not hmac.compare_digest(x_sandbox_dispatch_key, settings.app_secret_key):
-        raise HTTPException(403, "Forbidden")
-    if not ObjectId.is_valid(run_id):
-        raise HTTPException(404, "Sandbox run not found")
-    run = await SandboxRun.get(run_id)
-    if not run:
-        raise HTTPException(404, "Sandbox run not found")
-    if run.status != "queued":
-        raise HTTPException(409, "Sandbox run was already dispatched")
-    background_tasks.add_task(run_sandbox, run_id)
-    return {"accepted": True}
 
 
 @router.get("/sandbox/{job_id}/results")

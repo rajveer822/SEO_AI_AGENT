@@ -1,11 +1,14 @@
 import httpx
 import pytest
+from types import SimpleNamespace
 from app.main import app
 from app.core.config import settings
 
 
 @pytest.mark.asyncio
-async def test_health_and_swagger_endpoints():
+async def test_health_and_swagger_endpoints(monkeypatch):
+    from app.api import routes
+    monkeypatch.setattr(routes.docker_status_job, "apply_async", lambda: SimpleResult())
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         health = await client.get("/api/health")
@@ -24,6 +27,11 @@ async def test_health_and_swagger_endpoints():
     assert "/api/internal/sandbox/{run_id}/execute" not in schema.json()["paths"]
 
 
+class SimpleResult:
+    def get(self, **_kwargs):
+        return {"status": "operational", "message": "worker ok"}
+
+
 @pytest.mark.asyncio
 async def test_ai_status_never_returns_secret(monkeypatch):
     secret = "test-secret-that-must-not-leak"
@@ -34,17 +42,6 @@ async def test_ai_status_never_returns_secret(monkeypatch):
     assert response.status_code == 200
     assert secret not in response.text
     assert response.json()["gemini"]["configured"] is True
-
-
-@pytest.mark.asyncio
-async def test_internal_sandbox_dispatch_rejects_missing_or_invalid_secret(monkeypatch):
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        missing = await client.post("/api/internal/sandbox/000000000000000000000000/execute")
-        invalid = await client.post("/api/internal/sandbox/000000000000000000000000/execute",
-                                    headers={"x-sandbox-dispatch-key": "wrong"})
-    assert missing.status_code == 403
-    assert invalid.status_code == 403
 
 
 def test_celery_registers_long_running_job_types():

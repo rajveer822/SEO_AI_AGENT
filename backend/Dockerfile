@@ -1,3 +1,4 @@
+FROM docker:27-cli AS docker-cli
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PLAYWRIGHT_BROWSERS_PATH=/ms-playwright PIP_DEFAULT_TIMEOUT=300 PIP_RETRIES=10
@@ -6,10 +7,10 @@ WORKDIR /srv/app
 
 RUN addgroup --system app && adduser --system --ingroup app app
 
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libatomic1 \
     git \
-    docker.io \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

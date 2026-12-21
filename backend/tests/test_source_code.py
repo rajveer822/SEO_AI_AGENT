@@ -225,6 +225,19 @@ def test_sandbox_container_has_restricted_runtime_flags(monkeypatch):
     assert "--privileged" not in command and "/var/run/docker.sock" not in command
 
 
+@pytest.mark.parametrize(("which", "run", "expected"), [
+    (None, None, "cli_missing"),
+    ("docker", SimpleNamespace(returncode=1, stderr="Cannot connect to daemon", stdout=""), "daemon_unavailable"),
+    ("docker", SimpleNamespace(returncode=1, stderr="permission denied while connecting", stdout=""), "permission_denied"),
+    ("docker", SimpleNamespace(returncode=0, stderr="", stdout="27.0"), "operational"),
+])
+def test_docker_status_reports_distinct_states(monkeypatch, which, run, expected):
+    monkeypatch.setattr(sandbox.shutil, "which", lambda _name: which)
+    if run is not None:
+        monkeypatch.setattr(sandbox.subprocess, "run", lambda *args, **kwargs: run)
+    assert sandbox.docker_status()["status"] == expected
+
+
 def test_sandbox_timeout_fails_run_and_removes_container(tmp_path, monkeypatch):
     import app.services.sandbox as module
 

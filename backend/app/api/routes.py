@@ -2,6 +2,7 @@ import io
 import json
 import shutil
 import uuid
+import asyncio
 from datetime import datetime, timezone
 from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -17,6 +18,7 @@ from app.models.documents import (AgentTask, AuditIssue, AuditReport, BuildResul
 from app.services.source_code import root_path_for
 from app.schemas.api import AIConnectionPayload, KeywordRequest, ProjectCreate, ProjectUpdate, TaskOut
 from app.tasks.jobs import aeo_job, audit_job, crawl_job, geo_job, keyword_job, recommendations_job, report_job
+from app.tasks.source_jobs import docker_status_job
 from app.utils.urls import domain_from_url, normalize_url, validate_public_destination
 
 router = APIRouter(prefix="/api")
@@ -68,7 +70,12 @@ async def enqueue_task(task: AgentTask, job: Any, args: list[Any]) -> None:
 
 @router.get("/health")
 async def health():
-    return {"status": "ok", "database": "connected"}
+    try:
+        result = await asyncio.to_thread(lambda: docker_status_job.apply_async().get(timeout=4, propagate=False))
+        docker = result if isinstance(result, dict) else {"status": "worker_unavailable", "message": "Celery worker did not return Docker status."}
+    except Exception:
+        docker = {"status": "worker_unavailable", "message": "Celery worker is unavailable; check Redis and worker health."}
+    return {"status": "ok", "database": "connected", "docker": docker}
 
 
 @router.get("/dashboard")

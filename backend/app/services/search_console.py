@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import BaseModel, Field
@@ -49,12 +50,20 @@ def property_contains_url(site_url: str, url: str) -> bool:
         return False
 
 
+def project_contains_url(project_url: str, url: str) -> bool:
+    try:
+        return (urlsplit(project_url).hostname or "").lower().rstrip(".") == (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+
+
 def date_range(period: str, start: date | None = None, end: date | None = None) -> tuple[date, date]:
-    yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
+    today = datetime.now(ZoneInfo("America/Los_Angeles")).date()
+    yesterday = today - timedelta(days=1)
     if period == "custom":
         if start is None or end is None:
             raise ValueError("Custom date ranges require start_date and end_date")
-        if end >= datetime.now(timezone.utc).date():
+        if end >= today:
             end = yesterday
         if start > end:
             raise ValueError("The end date must be today or earlier and on or after the start date")
@@ -162,10 +171,14 @@ def map_inspection(result: dict[str, Any]) -> tuple[str, dict[str, Any]]:
 async def inspect_url(user_id: str, project: Project, connection: GoogleConnection,
                       association: ProjectSearchConsole, url: str, *, force: bool = False) -> URLInspection:
     normalized = normalize_url(url)
-    if not property_contains_url(association.site_url, normalized) or not property_contains_url(association.site_url, project.website_url):
+    if (not property_contains_url(association.site_url, normalized)
+            or not property_contains_url(association.site_url, project.website_url)
+            or not project_contains_url(project.website_url, normalized)):
         raise ValueError("The URL must be inside both the selected Search Console property and this project website")
     validate_public_destination(normalized)
-    previous = await URLInspection.find(URLInspection.project_id == str(project.id), URLInspection.url == normalized).sort("-inspected_at").first_or_none()
+    previous = await URLInspection.find(URLInspection.user_id == user_id,
+                                        URLInspection.project_id == str(project.id),
+                                        URLInspection.url == normalized).sort("-inspected_at").first_or_none()
     if previous and not force and previous.inspected_at > datetime.now(timezone.utc) - timedelta(hours=24):
         return previous
     response = await google_request(connection, "POST", "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect",
@@ -188,6 +201,8 @@ def inspection_out(item: URLInspection) -> dict[str, Any]:
             "user_canonical": index.get("userCanonical"), "robots_txt_state": index.get("robotsTxtState"),
             "indexing_state": index.get("indexingState"), "page_fetch_state": index.get("pageFetchState"),
             "sitemaps": index.get("sitemap", []), "referring_urls": index.get("referringUrls", []),
+            "rich_results_result": item.inspection_result.get("richResultsResult"),
+            "mobile_usability_result": item.inspection_result.get("mobileUsabilityResult"),
             "inspected_at": item.inspected_at}
 
 
@@ -197,22 +212,28 @@ async def _get_public_text(url: str, max_bytes: int = 5_000_000) -> tuple[int, s
                                  headers={"User-Agent": settings.crawler_user_agent}) as client:
         for _ in range(4):
             validate_public_destination(current)
-            response = await client.get(current)
-            if response.status_code in {301, 302, 303, 307, 308}:
-                location = response.headers.get("location")
-                if not location:
-                    return response.status_code, "", current
-                current = normalize_url(location, str(response.url))
-                continue
-            if len(response.content) > max_bytes:
-                return response.status_code, "", str(response.url)
-            return response.status_code, response.text, str(response.url)
+            async with client.stream("GET", current) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("location")
+                    if not location:
+                        return response.status_code, "", current
+                    current = normalize_url(location, str(response.url))
+                    continue
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > max_bytes:
+                        return response.status_code, "", str(response.url)
+                text = bytes(body).decode(response.encoding or "utf-8", errors="replace")
+                return response.status_code, text, str(response.url)
     return 310, "", current
 
 
 def parse_sitemap_xml(content: str) -> tuple[list[str], bool]:
     if not content or len(content.encode("utf-8", "ignore")) > 5_000_000:
         raise ValueError("Sitemap is empty or exceeds the 5 MB validation limit")
+    if "<!doctype" in content.lower() or "<!entity" in content.lower():
+        raise ValueError("Sitemap XML cannot contain a document type or entity declaration")
     try:
         root = ET.fromstring(content)
     except ET.ParseError as exc:
@@ -228,7 +249,7 @@ def parse_sitemap_xml(content: str) -> tuple[list[str], bool]:
     return values, kind == "sitemapindex"
 
 
-async def discover_sitemaps(project: Project) -> list[str]:
+async def discover_sitemaps(project: Project, site_url: str) -> list[str]:
     parts = urlsplit(project.website_url)
     origin = f"{parts.scheme}://{parts.netloc}"
     found: list[str] = []
@@ -239,7 +260,7 @@ async def discover_sitemaps(project: Project) -> list[str]:
                 candidate = line.split(":", 1)[1].strip()
                 try:
                     candidate = normalize_url(candidate)
-                    if property_contains_url(project.website_url, candidate):
+                    if property_contains_url(site_url, candidate):
                         found.append(candidate)
                 except ValueError:
                     continue
@@ -257,32 +278,71 @@ async def sync_sitemaps(user_id: str, project: Project, connection: GoogleConnec
         loc = item.get("path")
         if isinstance(loc, str):
             entries[loc] = item
-    for url in await discover_sitemaps(project):
+    for url in await discover_sitemaps(project, association.site_url):
         entries.setdefault(url, {})
-    records: list[SitemapRecord] = []
-    for url, google_info in entries.items():
+    processed: dict[str, dict[str, Any]] = {}
+    request_budget = 100
+    visiting: set[str] = set()
+
+    async def inspect_sitemap(url: str, google_info: dict[str, Any] | None = None, depth: int = 0) -> dict[str, Any]:
+        nonlocal request_budget
+        if url in processed:
+            return processed[url]
+        if url in visiting:
+            return {"status": "error", "metadata": {}, "urls": []}
+        visiting.add(url)
+        google_info = google_info or {}
         is_google = bool(google_info)
-        status = str(google_info.get("lastDownloaded") or ("submitted" if google_info else "discovered"))
+        base_status = ("pending" if google_info.get("isPending") else "submitted") if is_google else "discovered"
         metadata: dict[str, Any] = {"google": google_info, "validation": {"checked": False}}
-        if not is_google:
-            try:
-                http_status, content, resolved = await _get_public_text(url)
-                if not property_contains_url(association.site_url, resolved):
-                    raise ValueError("The sitemap redirects outside the selected Search Console property")
-                if not 200 <= http_status < 300:
-                    raise ValueError(f"Sitemap returned HTTP {http_status}")
-                if "xml" not in content[:1000].lower() and "<urlset" not in content[:1000].lower() and "<sitemapindex" not in content[:1000].lower():
-                    raise ValueError("Response does not appear to be a sitemap XML document")
-                locations, is_index = parse_sitemap_xml(content)
-                valid_urls = [item for item in locations if property_contains_url(association.site_url, item)]
-                metadata["validation"] = {"checked": True, "http_status": http_status, "valid": True,
-                                           "is_index": is_index, "location_count": len(locations),
-                                           "outside_property_count": len(locations) - len(valid_urls),
-                                           "urls": valid_urls[:5000]}
-                status = "valid"
-            except (ValueError, httpx.HTTPError) as exc:
-                metadata["validation"] = {"checked": True, "valid": False, "error": str(exc)[:300]}
-                status = "error"
+        if request_budget <= 0:
+            outcome = {"status": base_status, "metadata": metadata, "urls": []}
+            visiting.discard(url)
+            processed[url] = outcome
+            return outcome
+        request_budget -= 1
+        try:
+            if not property_contains_url(association.site_url, url):
+                raise ValueError("Sitemap is outside the selected Search Console property")
+            http_status, content, resolved = await _get_public_text(url)
+            if not property_contains_url(association.site_url, resolved):
+                raise ValueError("The sitemap redirects outside the selected Search Console property")
+            if not 200 <= http_status < 300:
+                raise ValueError(f"Sitemap returned HTTP {http_status}")
+            locations, is_index = parse_sitemap_xml(content)
+            valid_locations = [item for item in locations if property_contains_url(association.site_url, item)]
+            invalid_count = len(locations) - len(valid_locations)
+            page_urls = [] if is_index else valid_locations
+            child_sitemaps = valid_locations if is_index else []
+            if is_index and depth < 2:
+                for child in child_sitemaps[:50]:
+                    child_result = await inspect_sitemap(child, entries.get(child), depth + 1)
+                    page_urls.extend(child_result.get("urls", []))
+            metadata["validation"] = {"checked": True, "http_status": http_status, "valid": invalid_count == 0,
+                                       "is_index": is_index, "location_count": len(locations),
+                                       "outside_property_count": invalid_count,
+                                       "child_sitemaps": child_sitemaps[:100], "urls": list(dict.fromkeys(page_urls))[:5000]}
+            status = "error" if invalid_count else (base_status if is_google else "valid")
+            errors = google_info.get("errors")
+            if isinstance(errors, (int, float)) and errors > 0:
+                status = "google_error"
+            outcome = {"status": status, "metadata": metadata, "urls": metadata["validation"]["urls"]}
+        except (ValueError, httpx.HTTPError) as exc:
+            metadata["validation"] = {"checked": True, "valid": False, "error": str(exc)[:300]}
+            outcome = {"status": "error", "metadata": metadata, "urls": []}
+        visiting.discard(url)
+        processed[url] = outcome
+        return outcome
+
+    for url, google_info in list(entries.items())[:100]:
+        await inspect_sitemap(url, google_info)
+
+    records: list[SitemapRecord] = []
+    for url, outcome in processed.items():
+        google_info = outcome["metadata"].get("google", {})
+        is_google = bool(google_info)
+        status = outcome["status"]
+        metadata = outcome["metadata"]
         record = await SitemapRecord.find_one(SitemapRecord.user_id == user_id,
                                               SitemapRecord.project_id == str(project.id),
                                               SitemapRecord.sitemap_url == url)
@@ -358,6 +418,47 @@ async def generate_recommendations(user_id: str, project: Project, snapshot: Sea
         evidence[key] = {"kind": "Google URL Inspection result", "url": report.url,
                          "status": report.status, "coverage_state": report.coverage_state}
         urls.add(report.url)
+    latest_crawl = await CrawlRun.find(CrawlRun.project_id == str(project.id), CrawlRun.status == "completed").sort("-completed_at").first_or_none()
+    crawl_pages = (await CrawledPage.find(CrawledPage.project_id == str(project.id),
+                                          CrawledPage.crawl_id == str(latest_crawl.id)).sort("-crawled_at").limit(100).to_list()) if latest_crawl else []
+    latest_pages: dict[str, CrawledPage] = {}
+    for page in crawl_pages:
+        latest_pages.setdefault(page.url, page)
+    for page in list(latest_pages.values())[:20]:
+        key = f"crawl_{len(evidence) + 1}"
+        evidence[key] = {"kind": "Latest website crawl", "url": page.url, "http_status": page.status_code,
+                         "title": page.title, "meta_description": page.meta_description,
+                         "canonical_url": page.canonical_url, "noindex": page.noindex,
+                         "internal_link_count": len(page.internal_links), "crawl_error": page.crawl_error or None}
+        urls.add(page.url)
+    latest_report = await AuditReport.find(AuditReport.project_id == str(project.id),
+                                           AuditReport.status == "completed").sort("-created_at").first_or_none()
+    if latest_report:
+        audit_rows = await AuditIssue.find(AuditIssue.audit_id == str(latest_report.id)).limit(30).to_list()
+        for row in audit_rows:
+            key = f"seo_audit_{len(evidence) + 1}"
+            evidence[key] = {"kind": "Existing SEO audit finding", "url": row.affected_url,
+                             "title": row.title, "severity": row.severity, "rule": row.rule,
+                             "evidence": row.evidence, "recommendation": row.recommendation}
+            if row.affected_url:
+                urls.add(row.affected_url)
+        for category, report_data in (("AEO", latest_report.aeo), ("GEO", latest_report.geo)):
+            if report_data:
+                key = f"{category.lower()}_{len(evidence) + 1}"
+                evidence[key] = {"kind": f"Existing {category} audit summary", "report_created_at": latest_report.created_at.isoformat(),
+                                 "signals": {name: value[:10] if isinstance(value, list) else value
+                                             for name, value in list(report_data.items())[:20]}}
+    from app.models.documents import KeywordResearch
+    research_runs = await KeywordResearch.find(KeywordResearch.project_id == str(project.id)).sort("-created_at").limit(3).to_list()
+    for run in research_runs:
+        for idea in run.suggestions[:10]:
+            keyword = idea.get("keyword")
+            if not keyword:
+                continue
+            key = f"keyword_{len(evidence) + 1}"
+            evidence[key] = {"kind": "Existing keyword research suggestion", "keyword": keyword,
+                             "intent": idea.get("intent"), "content_topic": idea.get("content_topic"),
+                             "metrics_verified": run.metrics_verified}
     if not evidence:
         return []
     prompt = ("Create up to five practical SEO recommendations from the supplied evidence only. "
@@ -390,11 +491,14 @@ async def generate_recommendations(user_id: str, project: Project, snapshot: Sea
 
 
 async def detect_indexing_issues(user_id: str, project: Project, association: ProjectSearchConsole) -> list[IndexingIssue]:
-    pages = await CrawledPage.find(CrawledPage.project_id == str(project.id)).sort("-crawled_at").limit(1000).to_list()
+    crawl = await CrawlRun.find(CrawlRun.project_id == str(project.id), CrawlRun.status == "completed").sort("-completed_at").first_or_none()
+    pages = (await CrawledPage.find(CrawledPage.project_id == str(project.id), CrawledPage.crawl_id == str(crawl.id))
+             .sort("-crawled_at").limit(1000).to_list()) if crawl else []
     latest_pages: dict[str, CrawledPage] = {}
     for page in pages:
         latest_pages.setdefault(page.url, page)
-    inspections = await URLInspection.find(URLInspection.project_id == str(project.id)).sort("-inspected_at").limit(1000).to_list()
+    inspections = await URLInspection.find(URLInspection.user_id == user_id,
+                                           URLInspection.project_id == str(project.id)).sort("-inspected_at").limit(1000).to_list()
     latest_inspections: dict[str, URLInspection] = {}
     for item in inspections:
         latest_inspections.setdefault(item.url, item)
@@ -478,7 +582,6 @@ async def detect_indexing_issues(user_id: str, project: Project, association: Pr
                                  "cause": "The latest crawl found an internal link whose destination returned an HTTP error.",
                                  "recommendation": "Repair the destination or update the link to a valid page."})
 
-    crawl = await CrawlRun.find(CrawlRun.project_id == str(project.id), CrawlRun.status == "completed").sort("-completed_at").first_or_none()
     if crawl:
         for error in crawl.errors:
             if error.get("kind") == "robots_disallowed" and error.get("url"):
