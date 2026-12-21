@@ -10,7 +10,7 @@ A self-hosted SEO workspace for website projects, respectful page crawling, evid
 - An optional Playwright render pass for low-content JavaScript app shells. Browser requests are limited to the public project host. Install Chromium as described below.
 - Rule-based SEO checks with evidence, severity, remediation, and a detection rule for every issue.
 - Separate AEO and GEO heuristics over saved page content and structured data.
-- Gemini-first JSON generation with Pydantic validation and optional Ollama fallback. Results record the provider and model. Keyword suggestions never include invented volume, CPC, difficulty, traffic, or rank metrics.
+- Groq-first JSON generation with Gemini support, Pydantic validation, and optional Ollama fallback. Results record the provider and model. Keyword suggestions never include invented volume, CPC, difficulty, traffic, or rank metrics.
 - Celery jobs for crawling, audit/report creation, and keyword research. Task status is persisted in MongoDB and can be polled from the dashboard.
 - Responsive dashboard pages for overview, projects, add website, audit reports, SEO issues, AEO, GEO, keyword research, and AI/general settings.
 - JSON and PDF report downloads.
@@ -28,13 +28,13 @@ Browser (Next.js App Router / TypeScript / Tailwind)
               │
               ├── Redis broker ──► Celery worker ──► crawler + analyzers + AI
               │
-              └── Gemini primary ──► Ollama fallback (optional)
+              └── Groq / Gemini primary ──► Ollama fallback (optional)
 ```
 
 ## Prerequisites
 
 - Docker Desktop with Compose, or Python 3.12+, Node.js 22+, MongoDB 7+, and Redis 7+.
-- Gemini API key for hosted AI summaries and keyword ideation. Ollama can be used as a local fallback.
+- A Groq or Gemini API key for hosted AI summaries and keyword ideation. Ollama can be used as a local fallback.
 - For browser rendering outside Docker: Playwright Chromium (`python -m playwright install chromium`).
 
 ## Configuration
@@ -51,8 +51,9 @@ Important variables:
 | --- | --- |
 | `MONGODB_URL`, `MONGODB_DATABASE` | Primary application database |
 | `REDIS_URL` | Celery broker and result backend |
-| `LLM_PROVIDER` | Primary provider (`gemini` by default) |
-| `GEMINI_API_KEY`, `GEMINI_MODEL` | Gemini credentials and configurable model (`gemini-3.5-flash-lite` is the current sample) |
+| `LLM_PROVIDER` | Primary provider (`groq` by default; supports `groq`, `gemini`, or `ollama`) |
+| `GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_BASE_URL` | Groq credentials and OpenAI-compatible endpoint settings |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional Gemini credentials and configurable model |
 | `OLLAMA_ENABLED`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL` | Optional fallback. For Docker on Windows, use `http://host.docker.internal:11434` to reach host Ollama. |
 | `AI_TIMEOUT`, `AI_MAX_RETRIES` | Bounded provider request handling |
 | `CRAWLER_MAX_PAGES`, `CRAWLER_TIMEOUT`, `CRAWLER_DELAY`, `CRAWLER_MAX_CONCURRENCY` | Respectful crawler limits |
@@ -66,13 +67,13 @@ Important variables:
 | `GOOGLE_INSPECTION_MIN_INTERVAL_MS` | Shared minimum delay for URL Inspection calls |
 | `GOOGLE_INSPECTION_DAILY_LIMIT` | Conservative shared daily cap for URL Inspection calls per property |
 
-Gemini is accessed by the backend only. AI provider status endpoints expose whether a key is configured, never the key itself. Provider responses and logs do not include credentials. Source content and prompts receive common secret-pattern redaction before an AI request.
+AI providers are accessed by the backend only. AI provider status endpoints expose whether a key is configured, never the key itself. Provider responses and logs do not include credentials. Source content and prompts receive common secret-pattern redaction before an AI request.
 
 ## Start with Docker Compose
 
 ```powershell
 Copy-Item .env.example .env
-# Add GEMINI_API_KEY if you want Gemini features.
+# Add GROQ_API_KEY, or select Gemini and add GEMINI_API_KEY, for hosted AI features.
 docker compose up --build
 ```
 
@@ -194,7 +195,7 @@ Phase 2 source safety tests cover ZIP traversal, symlinks, expanded-size limits,
 3. GitHub cloning accepts HTTPS repository URLs on `github.com`. Public repositories work without credentials. Private repositories use backend-only `GITHUB_TOKEN`; the token is passed to Git through process environment configuration and is not saved in `.git/config` or returned to the browser.
 4. A clone creates a local `ai-seo-fix/<repository>-<timestamp>` branch. Fixes remain uncommitted. The workflow never commits, pushes, creates a remote branch or PR, merges, or deploys.
 5. Source analysis inspects supported project files, records actual file paths/lines and evidence, and adds saved audit evidence where it can be mapped. Unsupported structures are reported as unknown.
-6. Fix generation uses the configured Gemini-first AI manager and optional Ollama fallback. The backend validates minimal exact-text replacements or new-file proposals before saving them. Users review the diff, approve or reject suggestions, and must explicitly approve medium/high-risk changes.
+6. Fix generation uses the configured Groq or Gemini provider and optional Ollama fallback. The backend validates minimal exact-text replacements or new-file proposals before saving them. Users review the diff, approve or reject suggestions, and must explicitly approve medium/high-risk changes.
 7. Applying approved changes stores MongoDB snapshots before writing to the local workspace. Review history and rollback remain available. The source comparison reruns source checks; it does not claim the production site changed.
 8. Docker checks run after the user starts a sandbox run. The backend prepares a copy without environment files and known credentials, then launches a fixed project profile as UID 65534 with no capabilities, no-new-privileges, a read-only root filesystem, a dedicated writable project volume, no network by default, bounded CPU/memory/PIDs, and an execution timeout. The sandbox container never receives the Docker socket or host workspace path. Dependency installation is disabled; missing Node dependencies are reported as not run.
 9. Export creates a ZIP that excludes `.git`, local environment files, common credential files, dependency/build caches, and detected secret-bearing files. Original files not modified by the agent remain in the archive.
@@ -261,7 +262,7 @@ Private GitHub access currently uses `GITHUB_TOKEN` with read-only access to the
 
 - **Backend stops during startup:** confirm MongoDB is running and `MONGODB_URL` is reachable. The API requires MongoDB.
 - **Task remains pending:** confirm Redis is reachable and the Celery worker command is running. Redis broker errors are returned by task submission.
-- **Gemini unavailable:** verify `GEMINI_API_KEY`, selected `GEMINI_MODEL`, project access, and quota. When enabled and reachable, Ollama is tried after Gemini failure; the used provider is saved with generated content.
+- **AI provider unavailable:** verify the selected provider and its key (`GROQ_API_KEY` or `GEMINI_API_KEY`), model, project access, and quota. When enabled and reachable, Ollama is tried after a hosted-provider failure; the used provider is saved with generated content.
 - **Ollama unavailable from Compose:** use `host.docker.internal` as the base URL on Windows/macOS and verify the selected model has been pulled.
 - **Page blocked by crawler:** private, loopback, local, metadata, and non-HTTP destinations are rejected. Redirects outside the configured project host are blocked. The crawler honors robots.txt disallows and applicable crawl-delay values.
 - **JavaScript page stays thin:** confirm Playwright Chromium is installed in the backend image/environment. External host scripts are blocked by the same-host browser boundary.

@@ -51,6 +51,7 @@ services:
   scheduler:
     build: ./backend
     command: celery -A app.tasks.celery_app:celery_app beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule
+    healthcheck: { disable: true }
     restart: unless-stopped
     env_file: .env
     environment:

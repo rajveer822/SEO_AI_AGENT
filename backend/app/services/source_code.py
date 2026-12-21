@@ -21,7 +21,11 @@ from app.utils.urls import validate_public_destination
 
 TEXT_EXTENSIONS = {".html", ".htm", ".tsx", ".jsx", ".ts", ".js", ".vue", ".php", ".py", ".css", ".xml", ".json", ".txt", ".md"}
 IGNORED_DIRS = {".git", "node_modules", ".next", "dist", "build", "coverage", "vendor", "__pycache__", ".venv", "venv"}
-IGNORED_EXPORT_NAMES = {".env", ".env.local", ".env.development", ".env.production", ".env.test", "id_rsa", "id_ed25519"}
+IGNORED_EXPORT_NAMES = {
+    ".env", ".env.local", ".env.development", ".env.production", ".env.test", ".netrc", ".npmrc", ".pypirc",
+    ".dockercfg", "id_rsa", "id_ed25519", "id_ecdsa", "credentials", "credentials.json",
+    "service-account.json", "service_account.json", "secrets.json", "token.json",
+}
 MAX_SOURCE_FILE_BYTES = 256 * 1024
 MAX_ANALYSIS_BYTES = 2 * 1024 * 1024
 
@@ -37,7 +41,7 @@ def is_sensitive_source(path: str, content: str | None = None) -> bool:
     sensitive_patterns = (
         r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
         r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,})\b",
-        r"(?im)^\s*(?:aws_secret_access_key|private_key|client_secret|api_key|access_token|refresh_token|password)\s*[:=]\s*['\"]?[^\s'\"]{12,}",
+        r"(?im)(?:^|[,{;\s])['\"]?(?:aws_secret_access_key|private[_-]?key|client[_-]?secret|api[_-]?(?:key|token)|access[_-]?token|refresh[_-]?token|password|secret[_-]?key|auth[_-]?token)['\"]?\s*[:=]\s*['\"]?(?:Bearer\s+)?[^\s'\",}]{12,}",
     )
     return any(re.search(pattern, content) for pattern in sensitive_patterns)
 
@@ -48,7 +52,7 @@ def file_contains_secret(path: Path, relative_path: str) -> bool:
     patterns = [
         re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
         re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,})\b"),
-        re.compile(rb"(?im)^\s*(?:aws_secret_access_key|private_key|client_secret|api_key|access_token|refresh_token|password)\s*[:=]\s*['\"]?[^\s'\"]{12,}"),
+        re.compile(rb"(?im)(?:^|[,{;\s])['\"]?(?:aws_secret_access_key|private[_-]?key|client[_-]?secret|api[_-]?(?:key|token)|access[_-]?token|refresh[_-]?token|password|secret[_-]?key|auth[_-]?token)['\"]?\s*[:=]\s*['\"]?(?:Bearer\s+)?[^\s'\",}]{12,}"),
     ]
     overlap = 512
     tail = b""
@@ -104,6 +108,23 @@ def safe_join(root: Path, relative: str) -> Path:
     if not result.is_relative_to(base):
         raise ValueError("Source path escapes its workspace")
     return result
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", prefix=".agentai-",
+                                         suffix=".tmp", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except Exception:
+        if temporary:
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def extract_zip_safely(archive_path: Path, destination: Path) -> list[dict[str, Any]]:
@@ -635,22 +656,28 @@ def source_context(root: Path, paths: list[str], max_total: int = 36000) -> list
 def export_zip(root: Path, output: Path) -> dict[str, int]:
     count = added = deleted = 0
     output.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        for row in list_project_files(root, max_files=20000):
-            relative = row["path"]
-            lower_parts = {part.lower() for part in PurePosixPath(relative).parts}
-            name = PurePosixPath(relative).name.lower()
-            if lower_parts & IGNORED_DIRS or is_sensitive_source(relative):
-                continue
-            path = safe_join(root, relative)
-            if path.is_file():
-                if path.resolve() == output.resolve():
+    with tempfile.NamedTemporaryFile(prefix=f".{output.stem}-", suffix=".tmp", dir=output.parent, delete=False) as temp:
+        temporary = Path(temp.name)
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for row in list_project_files(root, max_files=20000):
+                relative = row["path"]
+                lower_parts = {part.lower() for part in PurePosixPath(relative).parts}
+                if lower_parts & IGNORED_DIRS or is_sensitive_source(relative):
                     continue
-                if file_contains_secret(path, relative):
-                    continue
-                archive.write(path, relative)
-                count += 1
-        deleted = 0
+                path = safe_join(root, relative)
+                if path.is_file():
+                    if path.resolve() in {output.resolve(), temporary.resolve()} or file_contains_secret(path, relative):
+                        continue
+                    archive.write(path, relative)
+                    count += 1
+        with zipfile.ZipFile(temporary) as archive:
+            if archive.testzip() is not None:
+                raise ValueError("The generated source ZIP failed its integrity check")
+        os.replace(temporary, output)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
     return {"file_count": count, "added_files": added, "deleted_files": deleted}
 
 

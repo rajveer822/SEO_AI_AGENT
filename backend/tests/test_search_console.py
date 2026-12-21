@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
+import time
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
@@ -102,6 +103,20 @@ def test_oauth_token_encryption_and_signed_session(monkeypatch):
     assert session_user_id(cookie) == "507f1f77bcf86cd799439011"
     assert session_user_id(cookie + "tampered") is None
     assert hash_state("state") != "state"
+
+
+@pytest.mark.asyncio
+async def test_identity_token_accepts_boolean_email_verified(monkeypatch):
+    import app.services.google_search_console as module
+    response = httpx.Response(200, json={
+        "aud": "client-id", "iss": "https://accounts.google.com", "exp": str(int(time.time()) + 300),
+        "email_verified": True, "sub": "google-subject", "email": "owner@example.com",
+    })
+    monkeypatch.setattr(settings, "google_client_id", "client-id")
+    with respx.mock(assert_all_called=True) as router:
+        router.get(module.TOKEN_INFO_ENDPOINT).mock(return_value=response)
+        identity = await module.verify_identity_token("id-token")
+    assert identity["email"] == "owner@example.com"
 
 
 @pytest.mark.asyncio

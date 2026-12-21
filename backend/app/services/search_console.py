@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from pymongo.errors import DuplicateKeyError
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -105,10 +105,17 @@ async def sync_performance(user_id: str, project: Project, connection: GoogleCon
 
     # The Search Analytics API returns top rows and can omit data. Each dimension is
     # queried independently so its rows are never misrepresented as a complete census.
-    aggregate, trend, queries, pages, countries, devices, query_pages = await asyncio.gather(
-        query([]), query(["date"], 1000), query(["query"], 1000), query(["page"], 1000),
-        query(["country"], 300), query(["device"], 20), query(["query", "page"], 1000),
-    )
+    # Search Console has per-user/property quotas. Running seven large queries
+    # concurrently makes transient 429/5xx failures much more likely and used
+    # to surface as a generic 502 in the dashboard. Keep the requests bounded
+    # and deterministic; each response is still real Google data.
+    aggregate = await query([])
+    trend = await query(["date"], 1000)
+    queries = await query(["query"], 1000)
+    pages = await query(["page"], 1000)
+    countries = await query(["country"], 300)
+    devices = await query(["device"], 20)
+    query_pages = await query(["query", "page"], 1000)
     totals = (_rows(aggregate, [])[0] if _rows(aggregate, []) else
               {"clicks": 0, "impressions": 0, "ctr": 0, "position": 0})
     trend_rows = _rows(trend, ["date"])
@@ -135,7 +142,27 @@ async def sync_performance(user_id: str, project: Project, connection: GoogleCon
     snapshot.synced_at = datetime.now(timezone.utc)
     snapshot.connection_id = str(connection.id)
     snapshot.site_url = association.site_url
-    await snapshot.save() if cached else await snapshot.insert()
+    if cached:
+        await snapshot.save()
+    else:
+        try:
+            await snapshot.insert()
+        except DuplicateKeyError:
+            # The page can request the same date range concurrently (summary,
+            # trend and table views). Another request may win the unique
+            # snapshot insert between our initial lookup and this insert.
+            # Reuse that canonical snapshot instead of turning a harmless race
+            # into a 502 response.
+            existing = await SearchPerformanceSnapshot.find_one(
+                SearchPerformanceSnapshot.user_id == user_id,
+                SearchPerformanceSnapshot.project_id == str(project.id),
+                SearchPerformanceSnapshot.site_url == association.site_url,
+                SearchPerformanceSnapshot.start_date == start.isoformat(),
+                SearchPerformanceSnapshot.end_date == end.isoformat(),
+            )
+            if not existing:
+                raise
+            snapshot = existing
     association.last_successful_sync = datetime.now(timezone.utc)
     association.updated_at = association.last_successful_sync
     await association.save()

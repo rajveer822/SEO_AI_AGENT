@@ -24,6 +24,7 @@ API_BASE = "https://www.googleapis.com/webmasters/v3"
 INSPECTION_ENDPOINT = "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect"
 TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 TOKEN_INFO_ENDPOINT = "https://oauth2.googleapis.com/tokeninfo"
+USERINFO_ENDPOINT = "https://openidconnect.googleapis.com/v1/userinfo"
 REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
 SESSION_COOKIE = "seo_gsc_session"
 
@@ -102,7 +103,10 @@ def authorization_uri(state: str, scopes: list[str], login_hint: str | None = No
         "access_type": "offline",
         "include_granted_scopes": "true",
         "state": state,
-        "prompt": "select_account",
+        # offline access is required for server-side refresh. Consent is
+        # intentionally requested so Google can issue a refresh_token even
+        # when the account authorized this client previously.
+        "prompt": "consent select_account",
     }
     if login_hint:
         params["login_hint"] = login_hint
@@ -120,13 +124,24 @@ async def exchange_code(code: str) -> dict[str, Any]:
             "grant_type": "authorization_code",
         })
     if response.status_code >= 400:
-        raise GoogleAPIError(response.status_code, "Google authorization could not be completed. Please try connecting again.")
+        # Keep the detailed response in the server log, but return a stable,
+        # actionable message to the browser. Google commonly returns
+        # invalid_grant here when the redirect URI or client credentials do
+        # not match the authorization request.
+        try:
+            error_data = response.json()
+        except ValueError:
+            error_data = {}
+        reason = error_data.get("error") or "unknown_error"
+        description = error_data.get("error_description") or ""
+        raise GoogleAPIError(response.status_code,
+                             f"Google authorization could not be completed ({reason}). {description}".strip())
     try:
         data = response.json()
     except ValueError as exc:
         raise GoogleAPIError(502, "Google returned an invalid authorization response.") from exc
-    if not data.get("access_token") or not data.get("id_token"):
-        raise GoogleAPIError(502, "Google did not return the required authorization tokens.")
+    if not data.get("access_token"):
+        raise GoogleAPIError(502, "Google did not return an access token.")
     return data
 
 
@@ -143,7 +158,21 @@ async def verify_identity_token(id_token: str) -> dict[str, Any]:
             raise GoogleAPIError(401, "Google identity response has expired.")
     except ValueError as exc:
         raise GoogleAPIError(401, "Google identity response is invalid.") from exc
-    if data.get("email_verified", "false").lower() != "true" or not data.get("sub") or not data.get("email"):
+    email_verified = data.get("email_verified", False)
+    if str(email_verified).lower() != "true" or not data.get("sub") or not data.get("email"):
+        raise GoogleAPIError(401, "Google did not provide a verified account identity.")
+    return data
+
+
+async def verify_userinfo(access_token_value: str) -> dict[str, Any]:
+    """Fallback identity lookup for providers/configurations omitting id_token."""
+    async with httpx.AsyncClient(timeout=settings.google_api_timeout, trust_env=False) as client:
+        response = await client.get(USERINFO_ENDPOINT,
+                                    headers={"Authorization": f"Bearer {access_token_value}"})
+    if response.status_code != 200:
+        raise GoogleAPIError(401, "Google identity verification failed.")
+    data = response.json()
+    if str(data.get("email_verified", False)).lower() != "true" or not data.get("sub") or not data.get("email"):
         raise GoogleAPIError(401, "Google did not provide a verified account identity.")
     return data
 
