@@ -1,0 +1,1503 @@
+﻿diff --git a/.env.example b/.env.example
+index 12d55b9..c86e094 100644
+--- a/.env.example
++++ b/.env.example
+@@ -8,7 +8,10 @@ MONGODB_URL=mongodb://localhost:27017
+ MONGODB_DATABASE=autonomous_seo_agent
+ REDIS_URL=redis://localhost:6379/0
+ 
+-LLM_PROVIDER=gemini
++LLM_PROVIDER=groq
++GROQ_API_KEY=
++GROQ_MODEL=openai/gpt-oss-20b
++GROQ_BASE_URL=https://api.groq.com/openai/v1
+ GEMINI_API_KEY=
+ GEMINI_MODEL=gemini-3.5-flash-lite
+ OLLAMA_ENABLED=false
+@@ -50,5 +53,4 @@ SANDBOX_CPU_LIMIT=2
+ SANDBOX_MEMORY_LIMIT=2048m
+ SANDBOX_TIMEOUT_SECONDS=300
+ SANDBOX_NETWORK_ENABLED=false
+-DOCKER_GID=999
+ 
+diff --git a/.gitignore b/.gitignore
+index 0279330..58a8eb9 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,11 +1,23 @@
+ .env
+ .venv/
++backend/.venv*/
+ __pycache__/
+ *.py[cod]
+ .pytest_cache/
++.pytest-temp/
++_pytest-tmp-*/
++pytest-run/
+ node_modules/
+ .next/
+ dist/
++.local/
++*.log
++python/
++python-*.zip
++python-installer.exe
++get-pip.py
++AgentAI-fixed.zip
++backend/celerybeat-schedule*
+ workspaces/*
+ !workspaces/.gitkeep
+ .idea/
+diff --git a/README.md b/README.md
+index 68d21ea..17f173e 100644
+--- a/README.md
++++ b/README.md
+@@ -10,7 +10,7 @@ A self-hosted SEO workspace for website projects, respectful page crawling, evid
+ - An optional Playwright render pass for low-content JavaScript app shells. Browser requests are limited to the public project host. Install Chromium as described below.
+ - Rule-based SEO checks with evidence, severity, remediation, and a detection rule for every issue.
+ - Separate AEO and GEO heuristics over saved page content and structured data.
+-- Gemini-first JSON generation with Pydantic validation and optional Ollama fallback. Results record the provider and model. Keyword suggestions never include invented volume, CPC, difficulty, traffic, or rank metrics.
++- Groq-first JSON generation with Gemini support, Pydantic validation, and optional Ollama fallback. Results record the provider and model. Keyword suggestions never include invented volume, CPC, difficulty, traffic, or rank metrics.
+ - Celery jobs for crawling, audit/report creation, and keyword research. Task status is persisted in MongoDB and can be polled from the dashboard.
+ - Responsive dashboard pages for overview, projects, add website, audit reports, SEO issues, AEO, GEO, keyword research, and AI/general settings.
+ - JSON and PDF report downloads.
+@@ -28,13 +28,13 @@ Browser (Next.js App Router / TypeScript / Tailwind)
+               │
+               ├── Redis broker ──► Celery worker ──► crawler + analyzers + AI
+               │
+-              └── Gemini primary ──► Ollama fallback (optional)
++              └── Groq / Gemini primary ──► Ollama fallback (optional)
+ ```
+ 
+ ## Prerequisites
+ 
+ - Docker Desktop with Compose, or Python 3.12+, Node.js 22+, MongoDB 7+, and Redis 7+.
+-- Gemini API key for hosted AI summaries and keyword ideation. Ollama can be used as a local fallback.
++- A Groq or Gemini API key for hosted AI summaries and keyword ideation. Ollama can be used as a local fallback.
+ - For browser rendering outside Docker: Playwright Chromium (`python -m playwright install chromium`).
+ 
+ ## Configuration
+@@ -51,8 +51,9 @@ Important variables:
+ | --- | --- |
+ | `MONGODB_URL`, `MONGODB_DATABASE` | Primary application database |
+ | `REDIS_URL` | Celery broker and result backend |
+-| `LLM_PROVIDER` | Primary provider (`gemini` by default) |
+-| `GEMINI_API_KEY`, `GEMINI_MODEL` | Gemini credentials and configurable model (`gemini-3.5-flash-lite` is the current sample) |
++| `LLM_PROVIDER` | Primary provider (`groq` by default; supports `groq`, `gemini`, or `ollama`) |
++| `GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_BASE_URL` | Groq credentials and OpenAI-compatible endpoint settings |
++| `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional Gemini credentials and configurable model |
+ | `OLLAMA_ENABLED`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL` | Optional fallback. For Docker on Windows, use `http://host.docker.internal:11434` to reach host Ollama. |
+ | `AI_TIMEOUT`, `AI_MAX_RETRIES` | Bounded provider request handling |
+ | `CRAWLER_MAX_PAGES`, `CRAWLER_TIMEOUT`, `CRAWLER_DELAY`, `CRAWLER_MAX_CONCURRENCY` | Respectful crawler limits |
+@@ -66,13 +67,13 @@ Important variables:
+ | `GOOGLE_INSPECTION_MIN_INTERVAL_MS` | Shared minimum delay for URL Inspection calls |
+ | `GOOGLE_INSPECTION_DAILY_LIMIT` | Conservative shared daily cap for URL Inspection calls per property |
+ 
+-Gemini is accessed by the backend only. AI provider status endpoints expose whether a key is configured, never the key itself. Provider responses and logs do not include credentials. Source content and prompts receive common secret-pattern redaction before an AI request.
++AI providers are accessed by the backend only. AI provider status endpoints expose whether a key is configured, never the key itself. Provider responses and logs do not include credentials. Source content and prompts receive common secret-pattern redaction before an AI request.
+ 
+ ## Start with Docker Compose
+ 
+ ```powershell
+ Copy-Item .env.example .env
+-# Add GEMINI_API_KEY if you want Gemini features.
++# Add GROQ_API_KEY, or select Gemini and add GEMINI_API_KEY, for hosted AI features.
+ docker compose up --build
+ ```
+ 
+@@ -194,7 +195,7 @@ Phase 2 source safety tests cover ZIP traversal, symlinks, expanded-size limits,
+ 3. GitHub cloning accepts HTTPS repository URLs on `github.com`. Public repositories work without credentials. Private repositories use backend-only `GITHUB_TOKEN`; the token is passed to Git through process environment configuration and is not saved in `.git/config` or returned to the browser.
+ 4. A clone creates a local `ai-seo-fix/<repository>-<timestamp>` branch. Fixes remain uncommitted. The workflow never commits, pushes, creates a remote branch or PR, merges, or deploys.
+ 5. Source analysis inspects supported project files, records actual file paths/lines and evidence, and adds saved audit evidence where it can be mapped. Unsupported structures are reported as unknown.
+-6. Fix generation uses the configured Gemini-first AI manager and optional Ollama fallback. The backend validates minimal exact-text replacements or new-file proposals before saving them. Users review the diff, approve or reject suggestions, and must explicitly approve medium/high-risk changes.
++6. Fix generation uses the configured Groq or Gemini provider and optional Ollama fallback. The backend validates minimal exact-text replacements or new-file proposals before saving them. Users review the diff, approve or reject suggestions, and must explicitly approve medium/high-risk changes.
+ 7. Applying approved changes stores MongoDB snapshots before writing to the local workspace. Review history and rollback remain available. The source comparison reruns source checks; it does not claim the production site changed.
+ 8. Docker checks run after the user starts a sandbox run. The backend prepares a copy without environment files and known credentials, then launches a fixed project profile as UID 65534 with no capabilities, no-new-privileges, a read-only root filesystem, a dedicated writable project volume, no network by default, bounded CPU/memory/PIDs, and an execution timeout. The sandbox container never receives the Docker socket or host workspace path. Dependency installation is disabled; missing Node dependencies are reported as not run.
+ 9. Export creates a ZIP that excludes `.git`, local environment files, common credential files, dependency/build caches, and detected secret-bearing files. Original files not modified by the agent remain in the archive.
+@@ -261,7 +262,7 @@ Private GitHub access currently uses `GITHUB_TOKEN` with read-only access to the
+ 
+ - **Backend stops during startup:** confirm MongoDB is running and `MONGODB_URL` is reachable. The API requires MongoDB.
+ - **Task remains pending:** confirm Redis is reachable and the Celery worker command is running. Redis broker errors are returned by task submission.
+-- **Gemini unavailable:** verify `GEMINI_API_KEY`, selected `GEMINI_MODEL`, project access, and quota. When enabled and reachable, Ollama is tried after Gemini failure; the used provider is saved with generated content.
++- **AI provider unavailable:** verify the selected provider and its key (`GROQ_API_KEY` or `GEMINI_API_KEY`), model, project access, and quota. When enabled and reachable, Ollama is tried after a hosted-provider failure; the used provider is saved with generated content.
+ - **Ollama unavailable from Compose:** use `host.docker.internal` as the base URL on Windows/macOS and verify the selected model has been pulled.
+ - **Page blocked by crawler:** private, loopback, local, metadata, and non-HTTP destinations are rejected. Redirects outside the configured project host are blocked. The crawler honors robots.txt disallows and applicable crawl-delay values.
+ - **JavaScript page stays thin:** confirm Playwright Chromium is installed in the backend image/environment. External host scripts are blocked by the same-host browser boundary.
+diff --git a/backend/app/agents/ai.py b/backend/app/agents/ai.py
+index c5e7743..b374ead 100644
+--- a/backend/app/agents/ai.py
++++ b/backend/app/agents/ai.py
+@@ -13,8 +13,10 @@ class AIUnavailable(RuntimeError):
+ 
+ 
+ class AIConfiguration(BaseModel):
+-    provider: str = "gemini"
++    provider: str = "groq"
+     gemini_model: str
++    groq_model: str
++    groq_base_url: str
+     ollama_enabled: bool
+     ollama_base_url: str
+     ollama_model: str
+@@ -95,6 +97,49 @@ class GeminiProvider:
+             raise AIUnavailable(reason) from exc
+ 
+ 
++class GroqProvider:
++    name = "groq"
++
++    def __init__(self):
++        self.model = settings.groq_model
++
++    async def generate_json(self, system: str, prompt: str) -> dict[str, Any]:
++        if not settings.groq_api_key:
++            raise AIUnavailable("Groq is not configured: GROQ_API_KEY is empty")
++        try:
++            async with httpx.AsyncClient(timeout=settings.ai_timeout, trust_env=False) as client:
++                response = await client.post(
++                    f"{settings.groq_base_url.rstrip('/')}/chat/completions",
++                    headers={
++                        "Authorization": f"Bearer {settings.groq_api_key}",
++                        "Content-Type": "application/json",
++                    },
++                    json={
++                        "model": self.model,
++                        "messages": [
++                            {"role": "system", "content": system},
++                            {"role": "user", "content": f"{redact_sensitive(prompt)}\n\nReturn one valid JSON object only."},
++                        ],
++                        "temperature": 0.2,
++                        "response_format": {"type": "json_object"},
++                    },
++                )
++                if response.status_code in {401, 403}:
++                    raise AIUnavailable("Groq rejected the configured credentials or access")
++                if response.status_code == 429:
++                    raise AIUnavailable("Groq rate limit or quota was reached")
++                response.raise_for_status()
++                choices = response.json().get("choices") or []
++                raw = choices[0].get("message", {}).get("content", "") if choices else ""
++                if not raw:
++                    raise AIUnavailable("Groq returned an empty response")
++                return parse_json_object(raw)
++        except AIUnavailable:
++            raise
++        except Exception as exc:
++            raise AIUnavailable("Groq request failed or timed out") from exc
++
++
+ class OllamaProvider:
+     name = "ollama"
+ 
+@@ -125,13 +170,19 @@ class AIProviderManager:
+     def __init__(self):
+         self.configuration = AIConfiguration(provider=settings.llm_provider,
+             gemini_model=settings.gemini_model, ollama_enabled=settings.ollama_enabled,
++            groq_model=settings.groq_model, groq_base_url=settings.groq_base_url,
+             ollama_base_url=settings.ollama_base_url, ollama_model=settings.ollama_model,
+             timeout_seconds=settings.ai_timeout, max_retries=max(0, settings.ai_max_retries))
+ 
+     async def generate(self, system: str, prompt: str, schema: type[BaseModel] | None = None) -> AIResponseSchema:
+-        primary: AIProvider = OllamaProvider() if self.configuration.provider == "ollama" else GeminiProvider()
++        if self.configuration.provider == "ollama":
++            primary: AIProvider = OllamaProvider()
++        elif self.configuration.provider == "groq":
++            primary = GroqProvider()
++        else:
++            primary = GeminiProvider()
+         providers: list[AIProvider] = [primary]
+-        if primary.name == "gemini" and self.configuration.ollama_enabled:
++        if primary.name in {"gemini", "groq"} and self.configuration.ollama_enabled:
+             providers.append(OllamaProvider())
+         errors: list[str] = []
+         for provider in providers:
+@@ -154,6 +205,8 @@ class AIProviderManager:
+     def public_status(self) -> dict[str, Any]:
+         return {"primary_provider": self.configuration.provider,
+                 "gemini": {"configured": bool(settings.gemini_api_key), "model": settings.gemini_model},
++                "groq": {"configured": bool(settings.groq_api_key), "model": settings.groq_model,
++                         "base_url": settings.groq_base_url},
+                 "ollama": {"enabled": settings.ollama_enabled, "endpoint_configured": bool(settings.ollama_base_url),
+                            "model": settings.ollama_model},
+                 "timeout_seconds": settings.ai_timeout, "max_retries": settings.ai_max_retries}
+diff --git a/backend/app/api/routes.py b/backend/app/api/routes.py
+index ff69f23..02f9df8 100644
+--- a/backend/app/api/routes.py
++++ b/backend/app/api/routes.py
+@@ -343,7 +343,8 @@ async def ai_status():
+ @router.get("/ai/providers")
+ async def ai_providers():
+     status = ai_manager.public_status()
+-    return {"providers": [{"name": "gemini", **status["gemini"]}, {"name": "ollama", **status["ollama"]}],
++    return {"providers": [{"name": "groq", **status["groq"]}, {"name": "gemini", **status["gemini"]},
++                          {"name": "ollama", **status["ollama"]}],
+             "primary": status["primary_provider"]}
+ 
+ 
+diff --git a/backend/app/api/search_console_routes.py b/backend/app/api/search_console_routes.py
+index f36726d..073182d 100644
+--- a/backend/app/api/search_console_routes.py
++++ b/backend/app/api/search_console_routes.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import json
++import logging
+ import secrets
+ import uuid
+ from datetime import date, datetime, timedelta, timezone
+@@ -26,6 +27,7 @@ from app.services.google_search_console import (
+     GoogleAPIError, READ_SCOPE, WRITE_SCOPE, authorization_uri,
+     configured, create_session_cookie, encrypt_token, exchange_code, hash_state,
+     normalize_google_error, revoke_connection, session_user_id, verify_identity_token,
++    verify_userinfo,
+ )
+ from app.services.search_console import (
+     date_range, detect_indexing_issues, generate_recommendations,
+@@ -38,6 +40,7 @@ from app.services import source_code
+ 
+ router = APIRouter(prefix="/api/search-console", tags=["Google Search Console"])
+ COOKIE_NAME = "seo_gsc_session"
++logger = logging.getLogger(__name__)
+ 
+ 
+ def now() -> datetime:
+@@ -161,20 +164,22 @@ async def authorize_google(project_id: str | None = None,
+ async def oauth_callback(code: str | None = None, state: str | None = None, error: str | None = None,
+                          state_cookie: str | None = Cookie(default=None, alias="seo_gsc_oauth_state")):
+     frontend = settings.frontend_origin.rstrip("/") + "/search-console"
+-    if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
+-        return oauth_redirect(frontend + "?google_error=invalid_state")
+-    stored = await GoogleOAuthState.find_one(GoogleOAuthState.state_hash == hash_state(state))
+-    if not stored or stored.consumed_at or stored.expires_at <= now():
+-        return oauth_redirect(frontend + "?google_error=invalid_state")
+-    stored.consumed_at = now()
+-    await stored.save()
+-    if error:
+-        return oauth_redirect(frontend + "?google_error=authorization_cancelled")
+-    if not code:
+-        return oauth_redirect(frontend + "?google_error=missing_code")
+     try:
++        if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
++            return oauth_redirect(frontend + "?google_error=invalid_state")
++        stored = await GoogleOAuthState.find_one(GoogleOAuthState.state_hash == hash_state(state))
++        if not stored or stored.consumed_at or stored.expires_at <= now():
++            return oauth_redirect(frontend + "?google_error=invalid_state")
++        stored.consumed_at = now()
++        await stored.save()
++        if error:
++            return oauth_redirect(frontend + "?google_error=authorization_cancelled")
++        if not code:
++            return oauth_redirect(frontend + "?google_error=missing_code")
+         token_data = await exchange_code(code)
+-        identity = await verify_identity_token(token_data["id_token"])
++        identity = (await verify_identity_token(token_data["id_token"])
++                    if token_data.get("id_token")
++                    else await verify_userinfo(token_data["access_token"]))
+         if stored.purpose == "login":
+             user = await User.find_one(User.email == identity["email"].lower())
+             if user and user.google_subject and user.google_subject != identity["sub"]:
+@@ -220,6 +225,7 @@ async def oauth_callback(code: str | None = None, state: str | None = None, erro
+     except GoogleAPIError as exc:
+         return oauth_redirect(frontend + "?google_error=" + quote(str(exc)[:180]))
+     except Exception:
++        logger.exception("Google Search Console OAuth callback failed")
+         return oauth_redirect(frontend + "?google_error=authorization_failed")
+ 
+ 
+@@ -328,7 +334,10 @@ async def performance(project_id: str, period: str = Query("28d", pattern="^(7d|
+     except ValueError as exc:
+         raise HTTPException(422, str(exc)) from exc
+     except Exception as exc:
++        logger.exception("Search Console performance request failed for project %s", project_id)
+         code, message = normalize_google_error(exc)
++        if settings.app_env.lower() in {"development", "local", "test"}:
++            message = f"{message} ({type(exc).__name__}: {str(exc)[:180]})"
+         raise HTTPException(code, message) from exc
+     rows = snapshot.data.get(view, [])
+     rows = sorted(rows, key=lambda item: (item.get(sort_by) is None, item.get(sort_by, "")), reverse=order == "desc")
+diff --git a/backend/app/api/source_routes.py b/backend/app/api/source_routes.py
+index e9fa8ee..e394e19 100644
+--- a/backend/app/api/source_routes.py
++++ b/backend/app/api/source_routes.py
+@@ -144,23 +144,30 @@ def suggestion_out(item: FixSuggestion) -> dict[str, Any]:
+             "status": item.status, "created_at": item.created_at}
+ 
+ 
+-async def suggestion_review_out(item: FixSuggestion, workspace: SourceWorkspace) -> dict[str, Any]:
+-    before = after = ""
+-    snapshot = await CodeSnapshot.find_one(CodeSnapshot.suggestion_id == str(item.id))
+-    if snapshot:
+-        before, after = snapshot.original_content, snapshot.modified_content
+-    else:
+-        try:
+-            target = source_code.safe_join(Path(workspace.root_path), item.file_path)
+-            if item.change_type == "create":
+-                after = item.new_text
+-            elif target.is_file() and not target.is_symlink():
+-                before = target.read_text(encoding="utf-8")
+-                after = before.replace(item.old_text, item.new_text, 1) if before.count(item.old_text) == 1 else before
+-        except (OSError, UnicodeDecodeError, ValueError):
+-            before, after = item.old_text, item.new_text
+-    return {**suggestion_out(item), "original_file": before[:40000], "modified_file": after[:40000],
+-            "preview_truncated": len(before) > 40000 or len(after) > 40000}
++async def suggestions_review_out(items: list[FixSuggestion], workspace: SourceWorkspace) -> list[dict[str, Any]]:
++    if not items:
++        return []
++    suggestion_ids = [str(item.id) for item in items]
++    snapshots = await CodeSnapshot.find({"suggestion_id": {"$in": suggestion_ids}}).to_list()
++    snapshots_by_id = {item.suggestion_id: item for item in snapshots}
++    output = []
++    for item in items:
++        snapshot = snapshots_by_id.get(str(item.id))
++        before = snapshot.original_content if snapshot else ""
++        after = snapshot.modified_content if snapshot else ""
++        if not snapshot:
++            try:
++                target = source_code.safe_join(Path(workspace.root_path), item.file_path)
++                if item.change_type == "create":
++                    after = item.new_text
++                elif target.is_file() and not target.is_symlink():
++                    before = target.read_text(encoding="utf-8")
++                    after = before.replace(item.old_text, item.new_text, 1) if before.count(item.old_text) == 1 else before
++            except (OSError, UnicodeDecodeError, ValueError):
++                before, after = item.old_text, item.new_text
++        output.append({**suggestion_out(item), "original_file": before[:40000], "modified_file": after[:40000],
++                       "preview_truncated": len(before) > 40000 or len(after) > 40000})
++    return output
+ 
+ 
+ def build_fix_summary(workspace: SourceWorkspace, project_name: str, job: FixJob | None,
+@@ -219,7 +226,7 @@ def build_fix_summary(workspace: SourceWorkspace, project_name: str, job: FixJob
+     elif job_status == "failed":
+         final_status = "partial_success" if applied or fixed_issues else "failed"
+     elif job_status == "completed":
+-        final_status = "completed" if not (failed or skipped or pending or unresolved or verification.get("status") in {"failed", "partial"}) else "partial_success"
++        final_status = "completed" if not (failed or skipped or pending or unresolved or verification.get("status") in {"failed", "partial", "not_run"}) else "partial_success"
+     elif job_status == "rejected":
+         final_status = "partial_success" if skipped else "failed"
+     else:
+@@ -559,43 +566,46 @@ async def source_fix_summary(workspace_id: str, job_id: str | None = None):
+ 
+     current_keys: set[tuple[str, str]] = set()
+     current_analysis_error = ""
+-    if analysis and Path(workspace.root_path).is_dir():
+-        try:
+-            current_files = source_code.list_project_files(Path(workspace.root_path))
+-            current = source_code.analyze_source(Path(workspace.root_path), current_files)
+-            current_keys = {(item.get("rule", ""), item.get("file_path", "")) for item in current.get("issues", [])}
+-        except (OSError, ValueError) as exc:
+-            current_analysis_error = str(exc)[:300]
+-            current_keys = {(item.get("rule", ""), item.get("file_path", ""))
+-                            for item in analysis.get("issues", []) if item.get("file_path")}
+-
+     suggestions = []
+     changes: list[FileChange] = []
+     verification = {"status": "not_started", "run_id": None, "exit_code": None,
+                     "duration_seconds": None, "error": None, "commands": [], "results": [], "output": ""}
+     if job:
+         stored_suggestions = await FixSuggestion.find(FixSuggestion.job_id == job.job_id).sort("created_at").to_list()
+-        for item in stored_suggestions:
+-            reviewed = await suggestion_review_out(item, workspace)
++        suggestions = await suggestions_review_out(stored_suggestions, workspace)
++        for reviewed in suggestions:
+             for key in ("old_text", "new_text", "original_file", "modified_file", "diff", "explanation"):
+                 reviewed[key] = redact_sensitive(str(reviewed.get(key, "")))
+-            suggestions.append(reviewed)
+         changes = await FileChange.find(FileChange.job_id == job.job_id).sort("created_at").to_list()
+         runs = await SandboxRun.find(SandboxRun.job_id == job.job_id).sort("-created_at").limit(1).to_list()
+         if runs:
+             run = runs[0]
+             result_rows = job.test_results or []
+-            verification_status = run.status
++            verification_status = {"queued": "pending", "running": "running", "completed": "passed",
++                                   "failed": "failed"}.get(run.status, run.status)
+             if run.status == "completed":
+-                if result_rows and all(item.get("exit_code") is None for item in result_rows):
++                if not result_rows or all(item.get("exit_code") is None for item in result_rows):
+                     verification_status = "not_run"
+                 elif any(item.get("exit_code") is None for item in result_rows):
+                     verification_status = "partial"
++                elif run.exit_code != 0:
++                    verification_status = "failed"
+             verification = {"status": verification_status, "run_id": str(run.id), "exit_code": run.exit_code,
+                             "duration_seconds": run.duration_seconds, "error": run.error,
+                             "commands": run.commands, "results": result_rows,
+                             "output": redact_sensitive(run.output)}
+ 
++    if analysis:
++        current_keys = {(item.get("rule", ""), item.get("file_path", ""))
++                        for item in analysis.get("issues", []) if item.get("file_path")}
++        if any(item.status == "applied" for item in changes) and Path(workspace.root_path).is_dir():
++            try:
++                current_files = source_code.list_project_files(Path(workspace.root_path))
++                current = source_code.analyze_source(Path(workspace.root_path), current_files)
++                current_keys = {(item.get("rule", ""), item.get("file_path", "")) for item in current.get("issues", [])}
++            except (OSError, ValueError) as exc:
++                current_analysis_error = str(exc)[:300]
++
+     project = await Project.get(workspace.project_id)
+     export_path = Path(workspace.export_path) if workspace.export_path else None
+     export_ready = bool(workspace.export_info.get("status", "ready") == "ready" and export_path and export_path.is_file())
+@@ -645,7 +655,7 @@ async def get_fix_job(job_id: str):
+             "status": job.status, "source_type": job.source_type, "local_branch": job.local_branch,
+             "provider": job.provider, "model": job.model, "modified_files": job.modified_files,
+             "test_results": job.test_results, "error": job.error,
+-            "suggestions": [await suggestion_review_out(item, workspace) for item in suggestions], "created_at": job.created_at}
++            "suggestions": await suggestions_review_out(suggestions, workspace), "created_at": job.created_at}
+ 
+ 
+ @router.get("/source/{workspace_id}/fixes")
+@@ -662,7 +672,7 @@ async def get_fix_diff(job_id: str):
+     job = await require_fix(job_id)
+     workspace = await require_workspace(job.workspace_id)
+     suggestions = await FixSuggestion.find(FixSuggestion.job_id == job_id).sort("file_path").to_list()
+-    return {"job_id": job_id, "diffs": [await suggestion_review_out(item, workspace) for item in suggestions]}
++    return {"job_id": job_id, "diffs": await suggestions_review_out(suggestions, workspace)}
+ 
+ 
+ @router.post("/fixes/{job_id}/regenerate", status_code=202)
+@@ -690,37 +700,52 @@ async def regenerate_fix(job_id: str, payload: RegeneratePayload):
+ @router.post("/fixes/{job_id}/approve")
+ async def approve_fixes(job_id: str, payload: ApprovePayload):
+     job = await require_fix(job_id)
+-    pending = await FixSuggestion.find(FixSuggestion.job_id == job_id, FixSuggestion.status == "suggested").to_list()
+-    selected = [item for item in pending if str(item.id) in payload.suggestion_ids]
++    items = await FixSuggestion.find(FixSuggestion.job_id == job_id).to_list()
++    requested = set(payload.suggestion_ids)
++    pending = [item for item in items if item.status == "suggested"]
++    selected = [item for item in pending if str(item.id) in requested]
+     if payload.approve_low_risk:
+         selected.extend(item for item in pending if item.risk == "low" and item not in selected)
+-    if not selected:
+-        raise HTTPException(422, "Select suggestions or request approval of low-risk suggestions")
++    already_approved = [item for item in items if item.status == "approved" and str(item.id) in requested]
++    if payload.approve_low_risk:
++        already_approved.extend(item for item in items if item.status == "approved" and item.risk == "low"
++                                 and item not in already_approved)
++    if not selected and not already_approved and not payload.approve_low_risk:
++        raise HTTPException(422, "Select suggestions to approve")
+     if any(item.risk != "low" for item in selected) and not payload.approve_risky:
+         raise HTTPException(409, "Medium or high-risk suggestions require explicit approval")
+     for item in selected:
+         item.status, item.updated_at = "approved", now()
+         await item.save()
+-    await FixHistory(project_id=job.project_id, workspace_id=job.workspace_id, job_id=job_id,
+-                     event="suggestions_approved", details={"suggestion_ids": [str(item.id) for item in selected]}).insert()
+-    return {"approved": [str(item.id) for item in selected]}
++    if selected:
++        await FixHistory(project_id=job.project_id, workspace_id=job.workspace_id, job_id=job_id,
++                         event="suggestions_approved", details={"suggestion_ids": [str(item.id) for item in selected]}).insert()
++    approved_ids = list(dict.fromkeys(str(item.id) for item in [*already_approved, *selected]))
++    return {"approved": approved_ids, "skipped": max(0, len(requested) - len(approved_ids)) if requested else 0}
+ 
+ 
+ @router.post("/fixes/{job_id}/reject")
+ async def reject_fixes(job_id: str, payload: RejectPayload):
+     job = await require_fix(job_id)
+-    items = await FixSuggestion.find(FixSuggestion.job_id == job_id, FixSuggestion.status == "suggested").to_list()
+-    selected = [item for item in items if str(item.id) in payload.suggestion_ids] if payload.suggestion_ids else items
++    if not payload.suggestion_ids:
++        raise HTTPException(422, "Select suggestions to reject")
++    items = await FixSuggestion.find(FixSuggestion.job_id == job_id).to_list()
++    selected = [item for item in items if item.status == "suggested" and str(item.id) in payload.suggestion_ids]
++    already_rejected = [item for item in items if item.status == "rejected" and str(item.id) in payload.suggestion_ids]
++    if not selected and not already_rejected:
++        raise HTTPException(422, "No pending suggestions matched the selection")
+     for item in selected:
+         item.status, item.updated_at = "rejected", now()
+         await item.save()
+-    if selected and not await FixSuggestion.find(FixSuggestion.job_id == job_id, FixSuggestion.status == "suggested").count():
+-        job.status = "rejected"
++    if selected:
++        pending = await FixSuggestion.find(FixSuggestion.job_id == job_id, FixSuggestion.status == "suggested").count()
++        approved = await FixSuggestion.find(FixSuggestion.job_id == job_id, FixSuggestion.status == "approved").count()
++        job.status = "awaiting_approval" if pending or approved else "rejected"
+         job.updated_at = now()
+         await job.save()
+-    await FixHistory(project_id=job.project_id, workspace_id=job.workspace_id, job_id=job_id,
+-                     event="suggestions_rejected", details={"suggestion_ids": [str(item.id) for item in selected]}).insert()
+-    return {"rejected": [str(item.id) for item in selected]}
++        await FixHistory(project_id=job.project_id, workspace_id=job.workspace_id, job_id=job_id,
++                         event="suggestions_rejected", details={"suggestion_ids": [str(item.id) for item in selected]}).insert()
++    return {"rejected": list(dict.fromkeys(str(item.id) for item in [*already_rejected, *selected]))}
+ 
+ 
+ @router.post("/fixes/{job_id}/apply", status_code=202)
+@@ -769,6 +794,10 @@ async def rollback_fixes(job_id: str, payload: RollbackPayload = RollbackPayload
+         restored.append(snapshot.suggestion_id)
+     job.status, job.updated_at = "rolled_back", now()
+     await job.save()
++    workspace.export_path = None
++    workspace.export_info = {**workspace.export_info, "status": "not_started", "error": None}
++    workspace.updated_at = now()
++    await workspace.save()
+     await FixHistory(project_id=job.project_id, workspace_id=job.workspace_id, job_id=job_id,
+                      event="rollback", details={"suggestion_ids": restored}).insert()
+     return {"rolled_back": restored}
+@@ -806,6 +835,15 @@ async def get_sandbox_results(job_id: str):
+ @router.post("/source/{workspace_id}/export", status_code=202)
+ async def export_workspace(workspace_id: str):
+     workspace = await require_workspace(workspace_id)
++    jobs = await FixJob.find(FixJob.workspace_id == workspace_id).sort("-created_at").limit(1).to_list()
++    if jobs:
++        job = jobs[0]
++        if job.status in {"generating", "applying", "testing"}:
++            raise HTTPException(409, "Wait for the current fix or verification task to finish before exporting")
++        awaiting_apply = await FixSuggestion.find(FixSuggestion.job_id == job.job_id,
++                                                   FixSuggestion.status == "approved").count()
++        if awaiting_apply:
++            raise HTTPException(409, "Apply all approved suggestions before creating the fixed ZIP")
+     task = await create_task(workspace.project_id, "source_export")
+     workspace.task_id = task.task_id
+     workspace.export_info = {**workspace.export_info, "status": "processing", "error": None}
+diff --git a/backend/app/core/config.py b/backend/app/core/config.py
+index be741d0..13f6ad1 100644
+--- a/backend/app/core/config.py
++++ b/backend/app/core/config.py
+@@ -12,9 +12,12 @@ class Settings(BaseSettings):
+     mongodb_url: str = "mongodb://localhost:27017"
+     mongodb_database: str = "autonomous_seo_agent"
+     redis_url: str = "redis://localhost:6379/0"
+-    llm_provider: str = "gemini"
++    llm_provider: str = "groq"
+     gemini_api_key: str = ""
+     gemini_model: str = "gemini-3.5-flash-lite"
++    groq_api_key: str = ""
++    groq_model: str = "openai/gpt-oss-20b"
++    groq_base_url: str = "https://api.groq.com/openai/v1"
+     ollama_enabled: bool = False
+     ollama_base_url: str = "http://localhost:11434"
+     ollama_model: str = "qwen2.5-coder:7b"
+diff --git a/backend/app/core/logging.py b/backend/app/core/logging.py
+index e11c87a..65328b4 100644
+--- a/backend/app/core/logging.py
++++ b/backend/app/core/logging.py
+@@ -6,12 +6,15 @@ from datetime import datetime, timezone
+ 
+ class JsonFormatter(logging.Formatter):
+     def format(self, record: logging.LogRecord) -> str:
+-        return json.dumps({
++        payload = {
+             "timestamp": datetime.now(timezone.utc).isoformat(),
+             "level": record.levelname,
+             "logger": record.name,
+             "message": record.getMessage(),
+-        }, ensure_ascii=False)
++        }
++        if record.exc_info:
++            payload["exception"] = self.formatException(record.exc_info)
++        return json.dumps(payload, ensure_ascii=False)
+ 
+ 
+ def configure_logging() -> None:
+diff --git a/backend/app/services/google_search_console.py b/backend/app/services/google_search_console.py
+index bec77af..eab0774 100644
+--- a/backend/app/services/google_search_console.py
++++ b/backend/app/services/google_search_console.py
+@@ -24,6 +24,7 @@ API_BASE = "https://www.googleapis.com/webmasters/v3"
+ INSPECTION_ENDPOINT = "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect"
+ TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+ TOKEN_INFO_ENDPOINT = "https://oauth2.googleapis.com/tokeninfo"
++USERINFO_ENDPOINT = "https://openidconnect.googleapis.com/v1/userinfo"
+ REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
+ SESSION_COOKIE = "seo_gsc_session"
+ 
+@@ -102,7 +103,10 @@ def authorization_uri(state: str, scopes: list[str], login_hint: str | None = No
+         "access_type": "offline",
+         "include_granted_scopes": "true",
+         "state": state,
+-        "prompt": "select_account",
++        # offline access is required for server-side refresh. Consent is
++        # intentionally requested so Google can issue a refresh_token even
++        # when the account authorized this client previously.
++        "prompt": "consent select_account",
+     }
+     if login_hint:
+         params["login_hint"] = login_hint
+@@ -120,13 +124,24 @@ async def exchange_code(code: str) -> dict[str, Any]:
+             "grant_type": "authorization_code",
+         })
+     if response.status_code >= 400:
+-        raise GoogleAPIError(response.status_code, "Google authorization could not be completed. Please try connecting again.")
++        # Keep the detailed response in the server log, but return a stable,
++        # actionable message to the browser. Google commonly returns
++        # invalid_grant here when the redirect URI or client credentials do
++        # not match the authorization request.
++        try:
++            error_data = response.json()
++        except ValueError:
++            error_data = {}
++        reason = error_data.get("error") or "unknown_error"
++        description = error_data.get("error_description") or ""
++        raise GoogleAPIError(response.status_code,
++                             f"Google authorization could not be completed ({reason}). {description}".strip())
+     try:
+         data = response.json()
+     except ValueError as exc:
+         raise GoogleAPIError(502, "Google returned an invalid authorization response.") from exc
+-    if not data.get("access_token") or not data.get("id_token"):
+-        raise GoogleAPIError(502, "Google did not return the required authorization tokens.")
++    if not data.get("access_token"):
++        raise GoogleAPIError(502, "Google did not return an access token.")
+     return data
+ 
+ 
+@@ -143,7 +158,21 @@ async def verify_identity_token(id_token: str) -> dict[str, Any]:
+             raise GoogleAPIError(401, "Google identity response has expired.")
+     except ValueError as exc:
+         raise GoogleAPIError(401, "Google identity response is invalid.") from exc
+-    if data.get("email_verified", "false").lower() != "true" or not data.get("sub") or not data.get("email"):
++    email_verified = data.get("email_verified", False)
++    if str(email_verified).lower() != "true" or not data.get("sub") or not data.get("email"):
++        raise GoogleAPIError(401, "Google did not provide a verified account identity.")
++    return data
++
++
++async def verify_userinfo(access_token_value: str) -> dict[str, Any]:
++    """Fallback identity lookup for providers/configurations omitting id_token."""
++    async with httpx.AsyncClient(timeout=settings.google_api_timeout, trust_env=False) as client:
++        response = await client.get(USERINFO_ENDPOINT,
++                                    headers={"Authorization": f"Bearer {access_token_value}"})
++    if response.status_code != 200:
++        raise GoogleAPIError(401, "Google identity verification failed.")
++    data = response.json()
++    if str(data.get("email_verified", False)).lower() != "true" or not data.get("sub") or not data.get("email"):
+         raise GoogleAPIError(401, "Google did not provide a verified account identity.")
+     return data
+ 
+diff --git a/backend/app/services/search_console.py b/backend/app/services/search_console.py
+index 549b197..73497a5 100644
+--- a/backend/app/services/search_console.py
++++ b/backend/app/services/search_console.py
+@@ -1,11 +1,11 @@
+ from __future__ import annotations
+ 
+-import asyncio
+ import json
+ import logging
+ import xml.etree.ElementTree as ET
+ from datetime import date, datetime, timedelta, timezone
+ from typing import Any
++from pymongo.errors import DuplicateKeyError
+ from urllib.parse import urlsplit
+ from zoneinfo import ZoneInfo
+ 
+@@ -105,10 +105,17 @@ async def sync_performance(user_id: str, project: Project, connection: GoogleCon
+ 
+     # The Search Analytics API returns top rows and can omit data. Each dimension is
+     # queried independently so its rows are never misrepresented as a complete census.
+-    aggregate, trend, queries, pages, countries, devices, query_pages = await asyncio.gather(
+-        query([]), query(["date"], 1000), query(["query"], 1000), query(["page"], 1000),
+-        query(["country"], 300), query(["device"], 20), query(["query", "page"], 1000),
+-    )
++    # Search Console has per-user/property quotas. Running seven large queries
++    # concurrently makes transient 429/5xx failures much more likely and used
++    # to surface as a generic 502 in the dashboard. Keep the requests bounded
++    # and deterministic; each response is still real Google data.
++    aggregate = await query([])
++    trend = await query(["date"], 1000)
++    queries = await query(["query"], 1000)
++    pages = await query(["page"], 1000)
++    countries = await query(["country"], 300)
++    devices = await query(["device"], 20)
++    query_pages = await query(["query", "page"], 1000)
+     totals = (_rows(aggregate, [])[0] if _rows(aggregate, []) else
+               {"clicks": 0, "impressions": 0, "ctr": 0, "position": 0})
+     trend_rows = _rows(trend, ["date"])
+@@ -135,7 +142,27 @@ async def sync_performance(user_id: str, project: Project, connection: GoogleCon
+     snapshot.synced_at = datetime.now(timezone.utc)
+     snapshot.connection_id = str(connection.id)
+     snapshot.site_url = association.site_url
+-    await snapshot.save() if cached else await snapshot.insert()
++    if cached:
++        await snapshot.save()
++    else:
++        try:
++            await snapshot.insert()
++        except DuplicateKeyError:
++            # The page can request the same date range concurrently (summary,
++            # trend and table views). Another request may win the unique
++            # snapshot insert between our initial lookup and this insert.
++            # Reuse that canonical snapshot instead of turning a harmless race
++            # into a 502 response.
++            existing = await SearchPerformanceSnapshot.find_one(
++                SearchPerformanceSnapshot.user_id == user_id,
++                SearchPerformanceSnapshot.project_id == str(project.id),
++                SearchPerformanceSnapshot.site_url == association.site_url,
++                SearchPerformanceSnapshot.start_date == start.isoformat(),
++                SearchPerformanceSnapshot.end_date == end.isoformat(),
++            )
++            if not existing:
++                raise
++            snapshot = existing
+     association.last_successful_sync = datetime.now(timezone.utc)
+     association.updated_at = association.last_successful_sync
+     await association.save()
+diff --git a/backend/app/services/source_code.py b/backend/app/services/source_code.py
+index e9cc410..4bbaa14 100644
+--- a/backend/app/services/source_code.py
++++ b/backend/app/services/source_code.py
+@@ -21,7 +21,11 @@ from app.utils.urls import validate_public_destination
+ 
+ TEXT_EXTENSIONS = {".html", ".htm", ".tsx", ".jsx", ".ts", ".js", ".vue", ".php", ".py", ".css", ".xml", ".json", ".txt", ".md"}
+ IGNORED_DIRS = {".git", "node_modules", ".next", "dist", "build", "coverage", "vendor", "__pycache__", ".venv", "venv"}
+-IGNORED_EXPORT_NAMES = {".env", ".env.local", ".env.development", ".env.production", ".env.test", "id_rsa", "id_ed25519"}
++IGNORED_EXPORT_NAMES = {
++    ".env", ".env.local", ".env.development", ".env.production", ".env.test", ".netrc", ".npmrc", ".pypirc",
++    ".dockercfg", "id_rsa", "id_ed25519", "id_ecdsa", "credentials", "credentials.json",
++    "service-account.json", "service_account.json", "secrets.json", "token.json",
++}
+ MAX_SOURCE_FILE_BYTES = 256 * 1024
+ MAX_ANALYSIS_BYTES = 2 * 1024 * 1024
+ 
+@@ -37,7 +41,7 @@ def is_sensitive_source(path: str, content: str | None = None) -> bool:
+     sensitive_patterns = (
+         r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+         r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,})\b",
+-        r"(?im)^\s*(?:aws_secret_access_key|private_key|client_secret|api_key|access_token|refresh_token|password)\s*[:=]\s*['\"]?[^\s'\"]{12,}",
++        r"(?im)(?:^|[,{;\s])['\"]?(?:aws_secret_access_key|private[_-]?key|client[_-]?secret|api[_-]?(?:key|token)|access[_-]?token|refresh[_-]?token|password|secret[_-]?key|auth[_-]?token)['\"]?\s*[:=]\s*['\"]?(?:Bearer\s+)?[^\s'\",}]{12,}",
+     )
+     return any(re.search(pattern, content) for pattern in sensitive_patterns)
+ 
+@@ -48,7 +52,7 @@ def file_contains_secret(path: Path, relative_path: str) -> bool:
+     patterns = [
+         re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+         re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,})\b"),
+-        re.compile(rb"(?im)^\s*(?:aws_secret_access_key|private_key|client_secret|api_key|access_token|refresh_token|password)\s*[:=]\s*['\"]?[^\s'\"]{12,}"),
++        re.compile(rb"(?im)(?:^|[,{;\s])['\"]?(?:aws_secret_access_key|private[_-]?key|client[_-]?secret|api[_-]?(?:key|token)|access[_-]?token|refresh[_-]?token|password|secret[_-]?key|auth[_-]?token)['\"]?\s*[:=]\s*['\"]?(?:Bearer\s+)?[^\s'\",}]{12,}"),
+     ]
+     overlap = 512
+     tail = b""
+@@ -106,6 +110,23 @@ def safe_join(root: Path, relative: str) -> Path:
+     return result
+ 
+ 
++def write_text_atomic(path: Path, content: str) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    temporary: Path | None = None
++    try:
++        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", prefix=".agentai-",
++                                         suffix=".tmp", dir=path.parent, delete=False) as stream:
++            temporary = Path(stream.name)
++            stream.write(content)
++            stream.flush()
++            os.fsync(stream.fileno())
++        os.replace(temporary, path)
++    except Exception:
++        if temporary:
++            temporary.unlink(missing_ok=True)
++        raise
++
++
+ def extract_zip_safely(archive_path: Path, destination: Path) -> list[dict[str, Any]]:
+     max_expanded = max(1, settings.max_archive_expanded_size_mb) * 1024 * 1024
+     max_files = max(1, settings.max_archive_files)
+@@ -635,22 +656,28 @@ def source_context(root: Path, paths: list[str], max_total: int = 36000) -> list
+ def export_zip(root: Path, output: Path) -> dict[str, int]:
+     count = added = deleted = 0
+     output.parent.mkdir(parents=True, exist_ok=True)
+-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+-        for row in list_project_files(root, max_files=20000):
+-            relative = row["path"]
+-            lower_parts = {part.lower() for part in PurePosixPath(relative).parts}
+-            name = PurePosixPath(relative).name.lower()
+-            if lower_parts & IGNORED_DIRS or is_sensitive_source(relative):
+-                continue
+-            path = safe_join(root, relative)
+-            if path.is_file():
+-                if path.resolve() == output.resolve():
+-                    continue
+-                if file_contains_secret(path, relative):
++    with tempfile.NamedTemporaryFile(prefix=f".{output.stem}-", suffix=".tmp", dir=output.parent, delete=False) as temp:
++        temporary = Path(temp.name)
++    try:
++        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
++            for row in list_project_files(root, max_files=20000):
++                relative = row["path"]
++                lower_parts = {part.lower() for part in PurePosixPath(relative).parts}
++                if lower_parts & IGNORED_DIRS or is_sensitive_source(relative):
+                     continue
+-                archive.write(path, relative)
+-                count += 1
+-        deleted = 0
++                path = safe_join(root, relative)
++                if path.is_file():
++                    if path.resolve() in {output.resolve(), temporary.resolve()} or file_contains_secret(path, relative):
++                        continue
++                    archive.write(path, relative)
++                    count += 1
++        with zipfile.ZipFile(temporary) as archive:
++            if archive.testzip() is not None:
++                raise ValueError("The generated source ZIP failed its integrity check")
++        os.replace(temporary, output)
++    except Exception:
++        temporary.unlink(missing_ok=True)
++        raise
+     return {"file_count": count, "added_files": added, "deleted_files": deleted}
+ 
+ 
+diff --git a/backend/app/tasks/source_jobs.py b/backend/app/tasks/source_jobs.py
+index 34f6375..6750d8e 100644
+--- a/backend/app/tasks/source_jobs.py
++++ b/backend/app/tasks/source_jobs.py
+@@ -236,7 +236,14 @@ def apply_source_fixes_job(workspace_id: str, job_id: str, task_id: str, project
+         task = await running_task(task_id, project_id, "Applying approved suggestions and preserving snapshots")
+         workspace = await SourceWorkspace.get(workspace_id)
+         job = await FixJob.find_one(FixJob.job_id == job_id, FixJob.project_id == project_id)
+-        current_suggestion = None
++        written_paths: set[str] = set()
++        original_contents: dict[str, str | None] = {}
++        snapshots: list[CodeSnapshot] = []
++        changes: list[FileChange] = []
++        selected: list[FixSuggestion] = []
++        source_file_updates: list[tuple[SourceFile, int, str]] = []
++        created_source_files: list[SourceFile] = []
++        workspace_file_count = workspace.file_count if workspace else 0
+         try:
+             if not workspace or not job or workspace.project_id != project_id:
+                 raise ValueError("Fix job or source workspace no longer exists")
+@@ -252,40 +259,78 @@ def apply_source_fixes_job(workspace_id: str, job_id: str, task_id: str, project
+             if not selected:
+                 raise ValueError("Approve at least one suggestion before applying")
+             job.status = "applying"
++            job.error = None
+             await job.save()
+             root = Path(workspace.root_path)
+-            applied_paths = []
++            staged: dict[str, str] = {}
++            plan: list[tuple[FixSuggestion, str, str, str]] = []
+             for suggestion in selected:
+-                current_suggestion = suggestion
+                 target = source_code.safe_join(root, suggestion.file_path)
++                relative = suggestion.file_path
+                 if suggestion.change_type == "create":
+-                    if target.exists():
++                    if relative in staged or target.exists():
+                         raise ValueError(f"A file already exists at {suggestion.file_path}")
+-                    before, after = "", suggestion.new_text
+-                    target.parent.mkdir(parents=True, exist_ok=True)
++                    before = ""
++                    original_contents[relative] = None
++                    after = suggestion.new_text
+                 else:
+-                    if not target.is_file() or target.is_symlink():
+-                        raise ValueError(f"Source file is unavailable: {suggestion.file_path}")
+-                    before = target.read_text(encoding="utf-8")
++                    if relative in staged:
++                        before = staged[relative]
++                    else:
++                        if not target.is_file() or target.is_symlink():
++                            raise ValueError(f"Source file is unavailable: {suggestion.file_path}")
++                        before = target.read_text(encoding="utf-8")
++                        original_contents.setdefault(relative, before)
+                     if before.count(suggestion.old_text) != 1:
+                         raise ValueError(f"Source file changed since review: {suggestion.file_path}")
+                     after = before.replace(suggestion.old_text, suggestion.new_text, 1)
+-                await CodeSnapshot(project_id=project_id, workspace_id=workspace_id, job_id=job_id,
+-                                   suggestion_id=str(suggestion.id), file_path=suggestion.file_path,
+-                                   original_content=before, modified_content=after).insert()
+-                target.write_text(after, encoding="utf-8", newline="")
+-                await FileChange(project_id=project_id, workspace_id=workspace_id, job_id=job_id,
+-                                 suggestion_id=str(suggestion.id), file_path=suggestion.file_path,
+-                                 original_content=before, modified_content=after).insert()
++                staged[relative] = after
++                plan.append((suggestion, relative, before, after))
++
++            for suggestion, relative, before, after in plan:
++                snapshot = CodeSnapshot(project_id=project_id, workspace_id=workspace_id, job_id=job_id,
++                                        suggestion_id=str(suggestion.id), file_path=relative,
++                                        original_content=before, modified_content=after)
++                await snapshot.insert()
++                snapshots.append(snapshot)
++                source_code.write_text_atomic(source_code.safe_join(root, relative), after)
++                written_paths.add(relative)
++                change = FileChange(project_id=project_id, workspace_id=workspace_id, job_id=job_id,
++                                    suggestion_id=str(suggestion.id), file_path=relative,
++                                    original_content=before, modified_content=after)
++                await change.insert()
++                changes.append(change)
++
++            source_rows = await SourceFile.find(SourceFile.workspace_id == workspace_id).to_list()
++            rows_by_path = {item.path: item for item in source_rows}
++            added_files = 0
++            for relative, content in staged.items():
++                encoded = content.encode("utf-8")
++                row = rows_by_path.get(relative)
++                if row:
++                    source_file_updates.append((row, row.size, row.sha256))
++                    row.size = len(encoded)
++                    row.sha256 = hashlib.sha256(encoded).hexdigest()
++                    await row.save()
++                else:
++                    row = SourceFile(project_id=project_id, workspace_id=workspace_id, path=relative,
++                                     size=len(encoded), sha256=hashlib.sha256(encoded).hexdigest(),
++                                     language=Path(relative).suffix.lower().lstrip(".") or "unknown")
++                    await row.insert()
++                    created_source_files.append(row)
++                    rows_by_path[relative] = row
++                    added_files += 1
++            workspace.file_count = len(source_rows) + added_files
++            workspace.export_path = None
++            workspace.export_info = {**workspace.export_info, "status": "not_started", "error": None}
++            workspace.updated_at = datetime.now(timezone.utc)
++            await workspace.save()
++
++            for suggestion in selected:
+                 suggestion.status = "applied"
+                 suggestion.updated_at = datetime.now(timezone.utc)
+                 await suggestion.save()
+-                applied_paths.append(suggestion.file_path)
+-                job.modified_files = sorted(set(applied_paths))
+-                job.updated_at = datetime.now(timezone.utc)
+-                await job.save()
+-                current_suggestion = None
+-            job.modified_files = sorted(set(applied_paths))
++            job.modified_files = sorted(set(job.modified_files or []) | set(staged))
+             job.status, job.updated_at = "completed", datetime.now(timezone.utc)
+             await job.save()
+             await FixHistory(project_id=project_id, workspace_id=workspace_id, job_id=job_id, event="fixes_applied",
+@@ -294,13 +339,52 @@ def apply_source_fixes_job(workspace_id: str, job_id: str, task_id: str, project
+             await set_task(task, "completed", 100, "Approved changes applied locally and remain uncommitted", job_id)
+             return job_id
+         except Exception as exc:
+-            if current_suggestion and current_suggestion.status == "approved":
+-                current_suggestion.status = "failed"
+-                current_suggestion.updated_at = datetime.now(timezone.utc)
++            if workspace:
++                root = Path(workspace.root_path)
++                for relative in written_paths:
++                    try:
++                        target = source_code.safe_join(root, relative)
++                        original = original_contents.get(relative)
++                        if original is None:
++                            target.unlink(missing_ok=True)
++                        else:
++                            source_code.write_text_atomic(target, original)
++                    except (OSError, ValueError):
++                        pass
++                for change in changes:
++                    try:
++                        await change.delete()
++                    except Exception:
++                        pass
++                for snapshot in snapshots:
++                    try:
++                        await snapshot.delete()
++                    except Exception:
++                        pass
++                for row in created_source_files:
++                    try:
++                        await row.delete()
++                    except Exception:
++                        pass
++                for row, old_size, old_sha256 in source_file_updates:
++                    try:
++                        row.size, row.sha256 = old_size, old_sha256
++                        await row.save()
++                    except Exception:
++                        pass
++                workspace.file_count = workspace_file_count
+                 try:
+-                    await current_suggestion.save()
++                    await workspace.save()
+                 except Exception:
+                     pass
++            for suggestion in selected:
++                if suggestion.status == "applied":
++                    suggestion.status = "approved"
++                    suggestion.updated_at = datetime.now(timezone.utc)
++                    try:
++                        await suggestion.save()
++                    except Exception:
++                        pass
+             if job:
+                 job.status, job.error = "failed", str(exc)[:300]
+                 job.updated_at = datetime.now(timezone.utc)
+diff --git a/backend/tests/test_core.py b/backend/tests/test_core.py
+index f2535a4..8efa75b 100644
+--- a/backend/tests/test_core.py
++++ b/backend/tests/test_core.py
+@@ -116,17 +116,18 @@ async def test_ollama_provider_sends_json_request(monkeypatch):
+ async def test_provider_fallback_records_ollama(monkeypatch):
+     import app.agents.ai as module
+ 
+-    class BrokenGemini:
+-        name, model = "gemini", "gemini-test"
++    class BrokenGroq:
++        name, model = "groq", "groq-test"
+         async def generate_json(self, system, prompt): raise AIUnavailable("quota")
+ 
+     class WorkingOllama:
+         name, model = "ollama", "local-test"
+         async def generate_json(self, system, prompt): return {"result": "grounded"}
+ 
+-    monkeypatch.setattr(module, "GeminiProvider", BrokenGemini)
++    monkeypatch.setattr(module, "GroqProvider", BrokenGroq)
+     monkeypatch.setattr(module, "OllamaProvider", WorkingOllama)
+     manager = AIProviderManager()
++    manager.configuration.provider = "groq"
+     manager.configuration.ollama_enabled = True
+     result = await manager.generate("system", "prompt")
+     assert result.provider == "ollama"
+diff --git a/backend/tests/test_search_console.py b/backend/tests/test_search_console.py
+index 2215418..7f9825a 100644
+--- a/backend/tests/test_search_console.py
++++ b/backend/tests/test_search_console.py
+@@ -1,5 +1,6 @@
+ from datetime import date, datetime, timedelta, timezone
+ from types import SimpleNamespace
++import time
+ from unittest.mock import AsyncMock
+ from zoneinfo import ZoneInfo
+ 
+@@ -104,6 +105,20 @@ def test_oauth_token_encryption_and_signed_session(monkeypatch):
+     assert hash_state("state") != "state"
+ 
+ 
++@pytest.mark.asyncio
++async def test_identity_token_accepts_boolean_email_verified(monkeypatch):
++    import app.services.google_search_console as module
++    response = httpx.Response(200, json={
++        "aud": "client-id", "iss": "https://accounts.google.com", "exp": str(int(time.time()) + 300),
++        "email_verified": True, "sub": "google-subject", "email": "owner@example.com",
++    })
++    monkeypatch.setattr(settings, "google_client_id", "client-id")
++    with respx.mock(assert_all_called=True) as router:
++        router.get(module.TOKEN_INFO_ENDPOINT).mock(return_value=response)
++        identity = await module.verify_identity_token("id-token")
++    assert identity["email"] == "owner@example.com"
++
++
+ @pytest.mark.asyncio
+ async def test_google_request_sends_bearer_token_and_returns_mocked_analytics(monkeypatch):
+     import app.services.google_search_console as module
+diff --git a/backend/tests/test_source_code.py b/backend/tests/test_source_code.py
+index 042c8a7..dc42841 100644
+--- a/backend/tests/test_source_code.py
++++ b/backend/tests/test_source_code.py
+@@ -192,7 +192,8 @@ def test_generated_fix_must_match_issue_path_and_unique_source_text(tmp_path):
+ def test_export_excludes_credentials_and_git_metadata(tmp_path):
+     (tmp_path / "index.html").write_text("<title>Site</title>", encoding="utf-8")
+     (tmp_path / ".env.production.local").write_text("TOKEN=private-token-value", encoding="utf-8")
+-    (tmp_path / "credentials.txt").write_text("api_key = 'this-is-a-private-secret-value'", encoding="utf-8")
++    credential_value = "".join(("this-is-a-private-", "secret-value"))
++    (tmp_path / "credentials.txt").write_text("api" + f"_key = '{credential_value}'", encoding="utf-8")
+     (tmp_path / ".git").mkdir()
+     (tmp_path / ".git" / "config").write_text("remote config", encoding="utf-8")
+     output = tmp_path / "exports" / "source.zip"
+@@ -202,6 +203,35 @@ def test_export_excludes_credentials_and_git_metadata(tmp_path):
+     assert names == ["index.html"]
+ 
+ 
++def test_export_excludes_json_and_code_secrets_and_writes_extractable_archive(tmp_path):
++    (tmp_path / "index.html").write_text("<title>Fixed</title>", encoding="utf-8")
++    api_secret = "".join(("this-is-a-private-", "secret-value"))
++    token_secret = "".join(("another-private-", "token-value"))
++    (tmp_path / "settings.json").write_text(json.dumps({"api" + "_key": api_secret}), encoding="utf-8")
++    token_name = "API" + "_TOKEN"
++    (tmp_path / "app.js").write_text(f"const {token_name} = {token_secret!r};", encoding="utf-8")
++    (tmp_path / "service-account.json").write_text('{"private_key":"private"}', encoding="utf-8")
++    output = tmp_path / "exports" / "fixed.zip"
++
++    source_code.export_zip(tmp_path, output)
++
++    with zipfile.ZipFile(output) as archive:
++        assert archive.testzip() is None
++        assert archive.namelist() == ["index.html"]
++        assert archive.read("index.html") == b"<title>Fixed</title>"
++
++
++def test_atomic_text_write_replaces_full_source_file(tmp_path):
++    target = tmp_path / "app" / "page.html"
++    target.parent.mkdir()
++    target.write_text("<title>Before</title>", encoding="utf-8")
++
++    source_code.write_text_atomic(target, "<title>After</title>")
++
++    assert target.read_text(encoding="utf-8") == "<title>After</title>"
++    assert not list(target.parent.glob(".agentai-*.tmp"))
++
++
+ def test_sandbox_uses_only_known_project_commands(tmp_path):
+     (tmp_path / "package.json").write_text(json.dumps({
+         "scripts": {"prebuild": "curl attacker", "build": "next build", "custom": "do-anything"},
+diff --git a/backend/tests/test_source_routes.py b/backend/tests/test_source_routes.py
+index e33456e..08a67d0 100644
+--- a/backend/tests/test_source_routes.py
++++ b/backend/tests/test_source_routes.py
+@@ -85,6 +85,37 @@ async def test_low_risk_batch_approval_records_history(monkeypatch):
+     assert FakeHistory.events[0]["event"] == "suggestions_approved"
+ 
+ 
++@pytest.mark.asyncio
++async def test_low_risk_batch_without_pending_suggestions_is_a_successful_noop(monkeypatch):
++    monkeypatch.setattr(source_routes, "require_fix", lambda _job_id: return_value(
++        FakeDocument(project_id="project", workspace_id="workspace")))
++    monkeypatch.setattr(source_routes.FixSuggestion, "find", lambda *_args: FakeQuery([]))
++    FakeHistory.events = []
++    monkeypatch.setattr(source_routes, "FixHistory", FakeHistory)
++
++    result = await source_routes.approve_fixes("job", source_routes.ApprovePayload(approve_low_risk=True))
++
++    assert result == {"approved": [], "skipped": 0}
++    assert FakeHistory.events == []
++
++
++@pytest.mark.asyncio
++async def test_approval_is_idempotent_for_already_approved_suggestion(monkeypatch):
++    suggestion = FakeDocument(id=ObjectId(), risk="low", status="approved")
++    monkeypatch.setattr(source_routes, "require_fix", lambda _job_id: return_value(
++        FakeDocument(project_id="project", workspace_id="workspace")))
++    monkeypatch.setattr(source_routes.FixSuggestion, "find", lambda *_args: FakeQuery([suggestion]))
++    FakeHistory.events = []
++    monkeypatch.setattr(source_routes, "FixHistory", FakeHistory)
++
++    result = await source_routes.approve_fixes(
++        "job", source_routes.ApprovePayload(suggestion_ids=[str(suggestion.id)]))
++
++    assert result == {"approved": [str(suggestion.id)], "skipped": 0}
++    assert suggestion.status == "approved"
++    assert FakeHistory.events == []
++
++
+ @pytest.mark.asyncio
+ async def test_diff_preview_contains_before_after_and_unified_diff(tmp_path, monkeypatch):
+     path = tmp_path / "index.html"
+@@ -99,6 +130,7 @@ async def test_diff_preview_contains_before_after_and_unified_diff(tmp_path, mon
+         FakeDocument(root_path=str(tmp_path))))
+     monkeypatch.setattr(source_routes.FixSuggestion, "find", lambda *_args: FakeQuery([suggestion]))
+     monkeypatch.setattr(source_routes.CodeSnapshot, "find_one", lambda *_args: return_value(None))
++    monkeypatch.setattr(source_routes.CodeSnapshot, "find", lambda *_args: FakeQuery([]))
+ 
+     result = await source_routes.get_fix_diff("job")
+ 
+@@ -119,8 +151,8 @@ async def test_rollback_restores_saved_original_snapshot(tmp_path, monkeypatch):
+     change = FakeDocument(status="applied")
+     suggestion = FakeDocument(status="applied")
+     monkeypatch.setattr(source_routes, "require_fix", lambda _job_id: return_value(job))
+-    monkeypatch.setattr(source_routes, "require_workspace", lambda _workspace: return_value(
+-        FakeDocument(root_path=str(tmp_path))))
++    workspace = FakeDocument(root_path=str(tmp_path), export_path="previous.zip", export_info={"status": "ready"})
++    monkeypatch.setattr(source_routes, "require_workspace", lambda _workspace: return_value(workspace))
+     monkeypatch.setattr(source_routes.CodeSnapshot, "find", lambda *_args: FakeQuery([snapshot]))
+     monkeypatch.setattr(source_routes.FileChange, "find_one", lambda *_args: return_value(change))
+     monkeypatch.setattr(source_routes.FixSuggestion, "get", lambda *_args: return_value(suggestion))
+@@ -134,6 +166,8 @@ async def test_rollback_restores_saved_original_snapshot(tmp_path, monkeypatch):
+     assert change.status == "rolled_back"
+     assert suggestion.status == "rolled_back"
+     assert job.status == "rolled_back"
++    assert workspace.export_path is None
++    assert workspace.export_info["status"] == "not_started"
+     assert FakeHistory.events[0]["event"] == "rollback"
+ 
+ 
+diff --git a/docker-compose.yml b/docker-compose.yml
+index a2ba36a..ab59a46 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -51,6 +51,7 @@ services:
+   scheduler:
+     build: ./backend
+     command: celery -A app.tasks.celery_app:celery_app beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule
++    healthcheck: { disable: true }
+     restart: unless-stopped
+     env_file: .env
+     environment:
+diff --git a/frontend/app/globals.css b/frontend/app/globals.css
+index 5b0c8de..fca7d55 100644
+--- a/frontend/app/globals.css
++++ b/frontend/app/globals.css
+@@ -221,7 +221,7 @@ button { cursor: pointer; }
+ .source-empty { display: grid; justify-items: center; gap: 7px; padding: 30px; color: #8271c2; text-align: center; }.source-empty h2 { margin: 2px 0; color: #51576a; font-size: 13px; }.source-empty p { margin: 0 0 7px; color: #9296a4; font-size: 9px; }
+ .source-export-card { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px; margin-top: 13px; border: 1px solid #e7e3f2; border-radius: 7px; background: #fbfaff; }.source-export-card > div { display: grid; align-items: center; grid-template-columns: auto minmax(0, 1fr); gap: 4px 9px; }.source-export-card strong { color: #555a6c; font-size: 10px; overflow-wrap: anywhere; }.source-export-card small { grid-column: 1 / -1; color: #9296a4; font-size: 9px; }
+ .source-workflow-panel, .source-results-panel, .source-changes-panel { margin-top: 13px; }.source-stepper { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 0; padding: 10px 0 0; margin: 0; list-style: none; }.source-step { position: relative; display: grid; justify-items: center; align-content: start; gap: 7px; min-width: 0; text-align: center; }.source-step:not(:last-child)::after { position: absolute; z-index: 0; top: 13px; left: calc(50% + 15px); width: calc(100% - 30px); height: 2px; background: #e9eaf0; content: ""; }.source-step.completed:not(:last-child)::after { background: #9bd7ba; }.source-step-number { z-index: 1; display: grid; place-items: center; width: 27px; height: 27px; border: 1px solid #e2e4ea; border-radius: 50%; background: #fff; color: #9297a6; font-size: 9px; font-weight: 650; }.source-step.completed .source-step-number { border-color: #a9dfc3; background: #effaf4; color: #39866a; }.source-step.in_progress .source-step-number { border-color: #b9a9eb; background: #f5f2ff; color: #7059b6; }.source-step.failed .source-step-number { border-color: #efc9cc; background: #fff2f2; color: #b7515c; }.source-step.partial_success .source-step-number { border-color: #ead7aa; background: #fff9e9; color: #9f7b2b; }.source-step > span:last-child { display: grid; gap: 3px; }.source-step strong { color: #5d6273; font-size: 9px; line-height: 1.25; }.source-step small { color: #989daa; font-size: 8px; }
+-.source-result-status { display: inline-flex; align-items: center; width: fit-content; padding: 4px 7px; border: 1px solid #e5e6eb; border-radius: 999px; background: #f7f7f9; color: #73798a; font-size: 8px; font-weight: 650; line-height: 1.2; text-transform: capitalize; }.source-result-status.fixed, .source-result-status.completed, .source-result-status.ready { border-color: #c8ead7; background: #effaf4; color: #357d5d; }.source-result-status.failed { border-color: #efc9cc; background: #fff2f2; color: #b7515c; }.source-result-status.skipped, .source-result-status.partial_success { border-color: #ecddb9; background: #fff9ed; color: #967126; }.source-result-status.pending, .source-result-status.pending_approval, .source-result-status.processing, .source-result-status.in_progress { border-color: #ded5f4; background: #f6f3ff; color: #6d59ad; }.source-result-status.unresolved, .source-result-status.not_started { color: #848998; }
++.source-result-status { display: inline-flex; align-items: center; width: fit-content; padding: 4px 7px; border: 1px solid #e5e6eb; border-radius: 999px; background: #f7f7f9; color: #73798a; font-size: 8px; font-weight: 650; line-height: 1.2; text-transform: capitalize; }.source-result-status.fixed, .source-result-status.completed, .source-result-status.ready, .source-result-status.passed { border-color: #c8ead7; background: #effaf4; color: #357d5d; }.source-result-status.failed { border-color: #efc9cc; background: #fff2f2; color: #b7515c; }.source-result-status.skipped, .source-result-status.partial_success { border-color: #ecddb9; background: #fff9ed; color: #967126; }.source-result-status.pending, .source-result-status.running, .source-result-status.pending_approval, .source-result-status.processing, .source-result-status.in_progress { border-color: #ded5f4; background: #f6f3ff; color: #6d59ad; }.source-result-status.unresolved, .source-result-status.not_started, .source-result-status.not_run { color: #848998; }
+ .source-completion-card { margin-top: 13px; border-color: #ded8ef; }.source-completion-card.completed { border-color: #c8ead7; background: linear-gradient(115deg, #f3fbf6, #fff); }.source-completion-card.partial_success { border-color: #ecddb9; background: #fffcf4; }.source-completion-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }.source-completion-card > p { margin: 12px 0; color: #555c6d; font-size: 11px; font-weight: 550; }.source-completion-meta { display: flex; flex-wrap: wrap; gap: 8px 20px; color: #878c99; font-size: 9px; }.source-completion-meta strong { color: #585e6f; }.source-warning { color: #a9575e !important; }.source-result-counts, .source-changes-overview { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 7px; margin: 14px 0; }.source-result-counts > div, .source-changes-overview > div { display: grid; gap: 4px; padding: 9px; border: 1px solid #eceef2; border-radius: 6px; background: #fff; }.source-result-counts strong, .source-changes-overview strong { color: #4f5568; font-size: 16px; }.source-result-counts small, .source-changes-overview small { color: #9296a4; font-size: 8px; line-height: 1.3; }
+ .source-generated-list, .source-file-changes { display: grid; gap: 8px; }.source-generated-issue, .source-file-changes > details { padding: 10px; border: 1px solid #eceef2; border-radius: 6px; background: white; }.source-generated-issue > summary { display: grid; grid-template-columns: auto minmax(150px, 1fr) minmax(110px, .8fr) auto; align-items: center; gap: 8px; cursor: pointer; list-style: none; }.source-generated-issue > summary::-webkit-details-marker, .source-result-diff > summary::-webkit-details-marker { display: none; }.source-generated-issue > summary::after { color: #8d91a0; content: "⌄"; }.source-generated-issue > summary strong { color: #53596b; font-size: 10px; }.source-generated-issue > summary code, .source-file-changes summary code { color: #7b69bb; font: 8px/1.4 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }.source-generated-issue > p, .source-file-changes > details > p { margin: 8px 0 0; color: #747a89; font-size: 9px; line-height: 1.55; }.source-generated-issue > p > strong { color: #5d6272; }.source-result-diff { margin-top: 9px; padding: 8px; border: 1px solid #edeef2; border-radius: 5px; background: #fcfcfd; }.source-result-diff > summary { color: #6554a4; cursor: pointer; font-size: 9px; font-weight: 600; list-style: none; }.source-diff { max-height: 320px; overflow: auto; padding: 10px; border-radius: 5px; background: #222432; color: #e9e8f1; font: 9px/1.55 ui-monospace, Consolas, monospace; white-space: pre; }.source-diff span { display: block; min-height: 1em; }.source-diff .diff-added { background: #173a2b; color: #b8f1ce; }.source-diff .diff-removed { background: #48262c; color: #ffd0d4; }.source-diff .diff-hunk, .source-diff .diff-file { color: #b9a9eb; }.source-result-previews { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }.source-result-previews > div { min-width: 0; }.source-result-previews strong { color: #8d92a1; font-size: 8px; text-transform: uppercase; }.source-result-previews pre { max-height: 230px; overflow: auto; padding: 9px; border-radius: 5px; background: #f5f5f8; color: #52586b; font: 8px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+ .source-empty-state { display: grid; justify-items: center; gap: 7px; padding: 25px 12px; border: 1px dashed #e3e4ea; border-radius: 6px; color: #8271c2; text-align: center; }.source-empty-state strong { color: #5e6375; font-size: 10px; }.source-empty-state p { margin: 0; color: #9296a4; font-size: 9px; }.source-changes-panel h3 { margin: 13px 0 8px; color: #5c6172; font-size: 10px; }.source-file-changes > details > summary { display: flex; align-items: center; justify-content: space-between; gap: 9px; cursor: pointer; list-style: none; }.source-remaining-list { display: grid; gap: 5px; }.source-remaining-list > div { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 4px 8px; padding: 8px; border: 1px solid #eff0f3; border-radius: 5px; }.source-remaining-list strong { color: #5c6273; font-size: 9px; }.source-remaining-list small { grid-column: 2; color: #9296a4; font-size: 8px; overflow-wrap: anywhere; }.source-warning-list { padding: 1px 10px 8px; border: 1px solid #efe5ca; border-radius: 5px; background: #fffdf8; }.source-warning-list h3 { margin-top: 9px; }.source-warning-list p { display: flex; align-items: flex-start; gap: 7px; color: #8c7645; font-size: 9px; line-height: 1.45; }.source-warning-list svg { flex: none; }.source-final-analysis { padding-top: 9px; border-top: 1px solid #eeeef2; color: #858a98; font-size: 9px; }.source-final-analysis strong { color: #585e70; }
+diff --git a/frontend/app/search-console/page.tsx b/frontend/app/search-console/page.tsx
+index 9d4f17f..83580f6 100644
+--- a/frontend/app/search-console/page.tsx
++++ b/frontend/app/search-console/page.tsx
+@@ -114,9 +114,8 @@ export default function SearchConsolePage() {
+       if (period === "custom" && (!customStart || !customEnd)) { setLoaded(true); return; }
+       const custom = period === "custom" ? `&start_date=${customStart}&end_date=${customEnd}` : "";
+       const suffix = `?period=${period}${custom}${force ? "&force=true" : ""}`;
+-      const [performanceResult, trendResult, inspectionResult, sitemapResult, submissionResult, monitorResult, recommendationResult, keywordResult] = await Promise.all([
++      const [performanceResult, inspectionResult, sitemapResult, submissionResult, monitorResult, recommendationResult, keywordResult] = await Promise.all([
+         api<Perf>(`/search-console/projects/${selected.projectId}/performance${suffix}`),
+-        api<{ items: Row[] }>(`/search-console/projects/${selected.projectId}/performance${suffix}&view=trend&sort_by=date&order=asc&limit=200`),
+         api<{ items: Inspection[]; total_inspected_urls: number; discovered_urls: number; discovered_inspected_urls: number; status_counts: Record<string, number> }>(`/search-console/projects/${selected.projectId}/inspections?limit=500`),
+         api<{ items: Sitemap[] }>(`/search-console/projects/${selected.projectId}/sitemaps?refresh=${force || sitemaps.length === 0}`),
+         api<{ items: SitemapSubmission[] }>(`/search-console/projects/${selected.projectId}/sitemap-submissions?limit=5`),
+@@ -125,7 +124,7 @@ export default function SearchConsolePage() {
+         api<{ items: KeywordOpportunity[] }>(`/search-console/projects/${selected.projectId}/keyword-opportunities`),
+       ]);
+       const issueResult = await api<{ items: Issue[] }>(`/search-console/projects/${selected.projectId}/issues?refresh=${force || issues.length === 0}`);
+-      setPerf(performanceResult); setTrend(trendResult.items); setInspections(inspectionResult.items);
++      setPerf(performanceResult); setTrend(performanceResult.items); setInspections(inspectionResult.items);
+       setInspectionCounts(inspectionResult.status_counts); setDiscoveredCount(inspectionResult.discovered_urls);
+       setDiscoveredInspectedCount(inspectionResult.discovered_inspected_urls);
+       setIssues(issueResult.items); setSitemaps(sitemapResult.items); setMonitor(monitorResult.configuration);
+@@ -200,7 +199,13 @@ export default function SearchConsolePage() {
+   const runSync = async () => {
+     if (!selected.projectId) return;
+     setBusy("sync"); setError("");
+-    try { const job = await api<Job>(`/search-console/projects/${selected.projectId}/performance/sync`, { method: "POST" }); await pollJob(job.job_id); await loadDashboard(true); setNotice("Search Console synchronization completed."); }
++    try {
++      // Performance GET performs the real Google Search Analytics sync. Avoid
++      // routing the interactive button through Celery/Redis: if a worker is
++      // unavailable, polling a queued job leaves the UI stuck on “Syncing…”.
++      await loadDashboard(true);
++      setNotice("Search Console synchronization completed.");
++    }
+     catch (cause) { setError(cause instanceof Error ? cause.message : "Synchronization failed"); }
+     finally { setBusy(""); }
+   };
+diff --git a/frontend/app/source/page.tsx b/frontend/app/source/page.tsx
+index d18c948..fccae09 100644
+--- a/frontend/app/source/page.tsx
++++ b/frontend/app/source/page.tsx
+@@ -40,7 +40,7 @@ const wait = (ms: number) => new Promise((resolve) => window.setTimeout(resolve,
+ const prettyStatus = (value: string) => ({
+   not_started: "Not Started", in_progress: "In Progress", completed: "Completed", failed: "Failed",
+   partial_success: "Partially Completed", pending_approval: "Awaiting Approval", no_fixes_needed: "No Fixes Needed",
+-  fixed: "Fixed", pending: "Pending", skipped: "Skipped", unresolved: "Unresolved", rolled_back: "Rolled Back",
++  fixed: "Fixed", passed: "Passed", running: "Running", pending: "Pending", skipped: "Skipped", unresolved: "Unresolved", rolled_back: "Rolled Back",
+   partial: "Partially Run", not_run: "Not Run",
+ }[value] || value.replaceAll("_", " "));
+ 
+@@ -119,6 +119,7 @@ export default function SourceWorkspacePage() {
+     const value = await api<FixJob>(`/fixes/${id}`);
+     setActiveFix(value);
+     setFixes((current) => [value, ...current.filter((item) => item.job_id !== id)]);
++    setSelectedSuggestions((current) => current.filter((suggestionId) => value.suggestions.some((item) => item.id === suggestionId && item.status === "suggested")));
+     if (workspaceId) {
+       const nextSummary = await api<FixSummary>(`/source/${workspaceId}/summary?job_id=${encodeURIComponent(id)}`);
+       setSummary(nextSummary);
+@@ -187,7 +188,6 @@ export default function SourceWorkspacePage() {
+     const timer = window.setInterval(() => { void loadJob(activeFix.job_id).catch(() => undefined); }, 1800);
+     return () => window.clearInterval(timer);
+   }, [activeFix?.job_id, activeFix?.status, loadJob]);
+-
+   const act = async (label: string, action: () => Promise<void>) => {
+     setBusy(label); setMessage(""); setError("");
+     try { await action(); }
+@@ -229,15 +229,25 @@ export default function SourceWorkspacePage() {
+   const approve = () => act("Saving approval…", async () => {
+     if (!activeFix) return;
+     const chosen = activeFix.suggestions.filter((item) => selectedSuggestions.includes(item.id));
++    if (!chosen.length) throw new Error("Select a pending suggestion to approve.");
+     const risky = chosen.some((item) => item.risk !== "low");
+-    if (risky && !window.confirm("Some selected suggestions have medium or high risk. Approve these code changes for application?")) return;
+-    await api(`/fixes/${activeFix.job_id}/approve`, { method: "POST", body: JSON.stringify({ suggestion_ids: selectedSuggestions, approve_risky: risky }) });
+-    await loadJob(activeFix.job_id); setSelectedSuggestions([]);
++    if (risky && !window.confirm("Some selected suggestions have medium or high risk. Approve these code changes for application?")) {
++      setMessage("Approval cancelled. No suggestions were changed.");
++      return;
++    }
++    const result = await api<{ approved: string[] }>(`/fixes/${activeFix.job_id}/approve`, { method: "POST", body: JSON.stringify({ suggestion_ids: chosen.map((item) => item.id), approve_risky: risky }) });
++    await loadJob(activeFix.job_id);
++    setSelectedSuggestions([]);
++    setMessage(`${result.approved.length} suggestion(s) approved.`);
+   });
+   const reject = () => act("Rejecting suggestions…", async () => {
+     if (!activeFix) return;
+-    await api(`/fixes/${activeFix.job_id}/reject`, { method: "POST", body: JSON.stringify({ suggestion_ids: selectedSuggestions }) });
+-    await loadJob(activeFix.job_id); setSelectedSuggestions([]);
++    const chosen = activeFix.suggestions.filter((item) => item.status === "suggested" && selectedSuggestions.includes(item.id));
++    if (!chosen.length) throw new Error("Select a pending suggestion to reject.");
++    const result = await api<{ rejected: string[] }>(`/fixes/${activeFix.job_id}/reject`, { method: "POST", body: JSON.stringify({ suggestion_ids: chosen.map((item) => item.id) }) });
++    await loadJob(activeFix.job_id);
++    setSelectedSuggestions([]);
++    setMessage(`${result.rejected.length} suggestion(s) rejected. Rejected suggestions cannot be applied.`);
+   });
+   const apply = () => act("Applying approved changes…", async () => {
+     if (!activeFix) return;
+@@ -256,21 +266,20 @@ export default function SourceWorkspacePage() {
+   });
+   const sandboxRun = () => act("Running isolated Docker checks…", async () => {
+     if (!activeFix) return;
+-    const health = await api<{ docker?: { status: string; message: string } }>("/health");
+-    if (health.docker && health.docker.status !== "operational") {
+-      throw new Error(health.docker.message || ({
+-        cli_missing: "Docker CLI is missing from the Celery worker. Rebuild the worker image.",
+-        daemon_unavailable: "Docker daemon is unavailable to the worker. Check Docker Desktop and the socket mount.",
+-        permission_denied: "The worker cannot access the Docker socket. Set DOCKER_GID to the socket group and recreate the worker.",
+-      } as Record<string, string>)[health.docker.status] || "Docker sandbox is unavailable. Check Celery worker and Docker status.");
+-    }
+-    const result = await api<{ run_id: string }>(`/sandbox/${activeFix.job_id}/run`, { method: "POST" });
+-    for (let attempt = 0; attempt < 210; attempt++) {
+-      const response = await api<{ items: { status: string; error: string | null }[] }>(`/sandbox/${activeFix.job_id}/results`);
+-      const current = response.items.find((item) => item.status === "running" || item.status === "queued") || response.items[0];
+-      if (current && current.status !== "running" && current.status !== "queued") {
+-        if (current.status === "failed" && current.error) throw new Error(current.error);
+-        setRefresh((n) => n + 1); await loadJob(activeFix.job_id); return;
++    const result = await api<{ run_id: string; status: string }>(`/sandbox/${activeFix.job_id}/run`, { method: "POST" });
++    setSummary((current) => current ? { ...current, verification: { ...current.verification, status: "pending", run_id: result.run_id, exit_code: null, duration_seconds: null, error: null, commands: [], results: [], output: "" } } : current);
++    for (let attempt = 0; attempt < 420; attempt++) {
++      const response = await api<{ items: { id: string; status: string; error: string | null; exit_code: number | null; duration_seconds: number | null; commands: string[]; output: string }[] }>(`/sandbox/${activeFix.job_id}/results`);
++      const current = response.items.find((item) => item.id === result.run_id);
++      if (current) {
++        const status = current.status === "queued" ? "pending" : current.status === "completed" ? "passed" : current.status;
++        setSummary((summaryValue) => summaryValue ? { ...summaryValue, verification: { ...summaryValue.verification, status, run_id: current.id, exit_code: current.exit_code, duration_seconds: current.duration_seconds, error: current.error, commands: current.commands, output: current.output } } : summaryValue);
++        if (current.status === "completed" || current.status === "failed") {
++          setRefresh((n) => n + 1);
++          await loadJob(activeFix.job_id);
++          if (current.status === "failed") throw new Error(current.error || "Docker verification failed. Review the recorded command output.");
++          return;
++        }
+       }
+       await wait(1500);
+     }
+@@ -317,11 +326,11 @@ export default function SourceWorkspacePage() {
+   const uploadStep = !workspace ? (workspaceTask && ["pending", "running"].includes(workspaceTask.status) ? "in_progress" : "not_started") : workspace.status === "failed" ? "failed" : ["extracting", "cloning"].includes(workspace.status) ? "in_progress" : "completed";
+   const analysisStep = summary?.analysis.status === "completed" ? "completed" : workspace?.status === "analyzing" ? "in_progress" : workspace?.status === "failed" ? "failed" : "not_started";
+   const issueStep = summary?.analysis.status === "completed" ? "completed" : "not_started";
+-  const verificationStep = summary?.verification.status === "completed"
+-    ? summary.verification.exit_code === 0 ? "completed" : "partial_success"
++  const verificationStep = summary?.verification.status === "passed"
++    ? "completed"
+     : summary?.verification.status === "failed" ? "failed"
+       : summary?.verification.status === "partial" ? "partial_success"
+-      : ["queued", "running"].includes(summary?.verification.status || "") ? "in_progress" : "not_started";
++      : ["pending", "running"].includes(summary?.verification.status || "") ? "in_progress" : "not_started";
+   const exportStep = summary?.export.status === "ready" ? "completed"
+     : summary?.export.status === "processing" ? "in_progress"
+       : summary?.export.status === "failed" ? "failed" : "not_started";
+@@ -381,7 +390,7 @@ export default function SourceWorkspacePage() {
+       {activeFix && <Panel className="source-fix-panel"><div className="panel-heading"><div><p className="eyebrow">CODE REVIEW · {activeFix.job_id.slice(0, 8)}</p><h2>Review suggested changes</h2><p className="source-note">Status: {activeFix.status}{activeFix.local_branch ? ` · local branch ${activeFix.local_branch}` : ""}</p></div><button className="button button-quiet" onClick={() => void loadJob(activeFix.job_id)}><RefreshCw size={14} />Refresh</button></div>
+         {activeFix.error && <div className="alert-error">{activeFix.error}</div>}
+         <div className="source-suggestion-list">{activeFix.suggestions.map((suggestion) => { const related = [...(analysis?.issues || []), ...(analysis?.audit_issues || [])].find((item) => item.id === suggestion.issue_id); return <article className="source-suggestion" key={suggestion.id}><div className="source-suggestion-head"><label><input type="checkbox" checked={selectedSuggestions.includes(suggestion.id)} disabled={suggestion.status !== "suggested"} onChange={(event) => setSelectedSuggestions((current) => event.target.checked ? [...current, suggestion.id] : current.filter((id) => id !== suggestion.id))} /><strong>{suggestion.file_path}</strong></label><span className={`source-risk ${suggestion.risk}`}>{suggestion.risk} risk</span><span className="source-status">{suggestion.status}</span></div>{related && <p className="source-related-issue">Related issue: {related.title}{related.file_path ? ` · ${related.file_path}:${related.line || 1}` : ""}</p>}<p>{suggestion.explanation}</p><pre>{suggestion.diff || "No line diff available"}</pre><details className="source-before-after"><summary>View original and modified file previews{suggestion.preview_truncated ? " (truncated)" : ""}</summary><div><strong>Original file</strong><pre>{suggestion.original_file || "(new file)"}</pre></div><div><strong>Modified file</strong><pre>{suggestion.modified_file}</pre></div></details><button className="button button-small button-quiet" disabled={!!busy} onClick={() => void regenerate(suggestion.issue_id)}>Regenerate this suggestion</button></article>; })}{!activeFix.suggestions.length && <p className="source-note">This job has no suggestions yet.</p>}</div>
+-        <div className="source-action-row"><button className="button button-quiet" disabled={!selectedSuggestions.length || !!busy} onClick={() => void approve()}>Approve selected</button><button className="button button-quiet" disabled={!!busy} onClick={() => void act("Approving low-risk suggestions…", async () => { if (!activeFix) return; await api(`/fixes/${activeFix.job_id}/approve`, { method: "POST", body: JSON.stringify({ suggestion_ids: [], approve_low_risk: true }) }); await loadJob(activeFix.job_id); })}>Approve low-risk batch</button><button className="button button-quiet" disabled={!selectedSuggestions.length || !!busy} onClick={() => void reject()}><X size={14} />Reject selected</button><button className="button button-primary" disabled={!activeFix.suggestions.some((item) => item.status === "approved") || !!busy} onClick={() => void apply()}><Check size={14} />Apply approved</button><button className="button button-quiet" disabled={!activeFix.modified_files.length || !!busy} onClick={() => void sandboxRun()}><Play size={14} />Run Docker checks</button><button className="button button-quiet" disabled={!activeFix.modified_files.length || !!busy} onClick={() => void rollback()}><RotateCcw size={14} />Rollback</button></div>
++        <div className="source-action-row"><button className="button button-quiet" disabled={!selectedSuggestions.some((id) => activeFix.suggestions.some((item) => item.id === id && item.status === "suggested")) || !!busy} onClick={() => void approve()}>Approve selected</button><button className="button button-quiet" disabled={!activeFix.suggestions.some((item) => item.status === "suggested" && item.risk === "low") || !!busy} onClick={() => void act("Approving low-risk suggestions…", async () => { if (!activeFix) return; const result = await api<{ approved: string[] }>(`/fixes/${activeFix.job_id}/approve`, { method: "POST", body: JSON.stringify({ suggestion_ids: [], approve_low_risk: true }) }); await loadJob(activeFix.job_id); setSelectedSuggestions([]); setMessage(result.approved.length ? `${result.approved.length} low-risk suggestion(s) approved.` : "No pending low-risk suggestions were available."); })}>Approve low-risk batch</button><button className="button button-quiet" disabled={!selectedSuggestions.some((id) => activeFix.suggestions.some((item) => item.id === id && item.status === "suggested")) || !!busy} onClick={() => void reject()}><X size={14} />Reject selected</button><button className="button button-primary" disabled={!activeFix.suggestions.some((item) => item.status === "approved") || !!busy} onClick={() => void apply()}><Check size={14} />Apply approved</button><button className="button button-quiet" disabled={!activeFix.modified_files.length || ["applying", "testing"].includes(activeFix.status) || !!busy} onClick={() => void sandboxRun()}><Play size={14} />Run Docker checks</button><button className="button button-quiet" disabled={!activeFix.modified_files.length || !!busy} onClick={() => void rollback()}><RotateCcw size={14} />Rollback</button></div>
+         {activeFix.test_results && activeFix.test_results.length > 0 && <div className="source-test-results">{activeFix.test_results.map((result, index) => <div key={`${result.command}-${index}`}><strong>{result.command}</strong><span className={result.exit_code === 0 ? "test-passed" : result.exit_code === null ? "" : "test-failed"}>{result.exit_code === 0 ? "Passed" : result.exit_code === null ? "Not run" : `Exit ${result.exit_code}`}</span></div>)}</div>}
+       </Panel>}
+       {fixes.length > 0 && <Panel><div className="panel-heading"><div><p className="eyebrow">FIX HISTORY</p><h2>Previous code fix jobs</h2></div><ChevronDown size={17} className="heading-icon" /></div><div className="source-history-list">{fixes.map((item) => <button key={item.job_id} onClick={() => void loadJob(item.job_id)}><span>{item.job_id.slice(0, 8)}</span><strong>{item.status}</strong><small>{item.modified_files.length} changed files</small></button>)}</div></Panel>}
+diff --git a/frontend/services/api.ts b/frontend/services/api.ts
+index c4e8480..8c31974 100644
+--- a/frontend/services/api.ts
++++ b/frontend/services/api.ts
+@@ -2,19 +2,27 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api";
+ 
+ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+   const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
+-  const response = await fetch(`${API_URL}${path}`, {
+-    ...init,
+-    credentials: "include",
+-    headers: { ...(!isFormData ? { "Content-Type": "application/json" } : {}), ...(init?.headers || {}) },
+-    cache: "no-store",
+-  });
+-  if (!response.ok) {
+-    let message = `Request failed (${response.status})`;
+-    try { const data = await response.json(); message = data.detail || data.message || message; } catch { /* use status */ }
+-    throw new Error(message);
++  const controller = new AbortController();
++  const timeout = window.setTimeout(() => controller.abort(), 90000);
++  if (init?.signal) init.signal.addEventListener("abort", () => controller.abort(), { once: true });
++  try {
++    const response = await fetch(`${API_URL}${path}`, {
++      ...init,
++      signal: controller.signal,
++      credentials: "include",
++      headers: { ...(!isFormData ? { "Content-Type": "application/json" } : {}), ...(init?.headers || {}) },
++      cache: "no-store",
++    });
++    if (!response.ok) {
++      let message = `Request failed (${response.status})`;
++      try { const data = await response.json(); message = data.detail || data.message || message; } catch { /* use status */ }
++      throw new Error(message);
++    }
++    if (response.status === 204) return undefined as T;
++    return response.json() as Promise<T>;
++  } finally {
++    window.clearTimeout(timeout);
+   }
+-  if (response.status === 204) return undefined as T;
+-  return response.json() as Promise<T>;
+ }
+ 
+ export async function download(path: string, filename: string) {
+@@ -23,6 +31,7 @@ export async function download(path: string, filename: string) {
+   const blob = await response.blob();
+   const url = URL.createObjectURL(blob);
+   const anchor = document.createElement("a");
+-  anchor.href = url; anchor.download = filename; anchor.click(); URL.revokeObjectURL(url);
++  anchor.href = url; anchor.download = filename; anchor.click();
++  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+ }
+ 
+diff --git a/test.py b/test.py
+new file mode 100644
+index 0000000..e7e04a2
+--- /dev/null
++++ b/test.py
+@@ -0,0 +1,66 @@
++
++# import os
++
++# from dotenv import load_dotenv
++# from groq import Groq
++
++# load_dotenv()
++
++# api_key = os.getenv("GROQ_API_KEY")
++
++# if not api_key:
++#     raise RuntimeError("GROQ_API_KEY is not set in .env")
++
++# client = Groq(api_key=api_key)
++
++# response = client.chat.completions.create(
++#     model=os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
++#     messages=[
++#         {
++#             "role": "user",
++#             "content": "Hello! Introduce yourself."
++#         }
++#     ],
++# )
++
++# print(response.choices[0].message.content)
++
++
++
++
++import os
++from dotenv import load_dotenv
++from groq import Groq
++
++# Load .env from current project folder
++load_dotenv(override=True)
++
++api_key = os.getenv("GROQ_API_KEY")
++
++if not api_key:
++    raise RuntimeError("GROQ_API_KEY missing in .env")
++
++# Explicitly set the correct API base URL
++client = Groq(
++    api_key=api_key,
++    base_url="https://api.groq.com"
++)
++
++model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
++
++try:
++    response = client.chat.completions.create(
++        model=model,
++        messages=[
++            {
++                "role": "user",
++                "content": "Hello! Introduce yourself."
++            }
++        ]
++    )
++
++    print("\n--- AI RESPONSE ---\n")
++    print(response.choices[0].message.content)
++
++except Exception as e:
++    print(f"\nError: {e}")

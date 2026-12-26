@@ -219,6 +219,21 @@ async def test_oauth_callback_rejects_state_without_matching_browser_cookie():
     assert "invalid_state" in response.headers["location"]
 
 
+def test_oauth_datetimes_normalize_naive_utc():
+    from datetime import datetime, timezone
+    from app.api.search_console_routes import as_utc
+    value = as_utc(datetime(2026, 1, 1, 12, 0, 0))
+    assert value.tzinfo == timezone.utc
+    assert value.hour == 12
+
+
+def test_oauth_datetimes_preserve_and_convert_aware_values():
+    from datetime import datetime, timedelta, timezone
+    from app.api.search_console_routes import as_utc
+    value = as_utc(datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))))
+    assert value == datetime(2026, 1, 1, 6, 30, 0, tzinfo=timezone.utc)
+
+
 @pytest.mark.asyncio
 async def test_sitemap_submission_requires_write_scope(monkeypatch):
     from fastapi import HTTPException

@@ -79,7 +79,8 @@ def _rows(response: dict[str, Any], dimensions: list[str]) -> list[dict[str, Any
     for row in response.get("rows", []):
         keys = row.get("keys", [])
         item = {key: keys[index] for index, key in enumerate(dimensions) if index < len(keys)}
-        item.update({field: row.get(field, 0) for field in ("clicks", "impressions", "ctr", "position")})
+        item.update({field: row.get(field, 0) if row.get(field) is not None else 0
+                     for field in ("clicks", "impressions", "ctr", "position")})
         result.append(item)
     return result
 
@@ -94,7 +95,9 @@ async def sync_performance(user_id: str, project: Project, connection: GoogleCon
         SearchPerformanceSnapshot.start_date == start.isoformat(),
         SearchPerformanceSnapshot.end_date == end.isoformat(),
     )
-    if cached and not force and cached.synced_at > datetime.now(timezone.utc) - timedelta(hours=6):
+    cached_synced_at = cached.synced_at if cached and cached.synced_at.tzinfo else (
+        cached.synced_at.replace(tzinfo=timezone.utc) if cached else None)
+    if cached and not force and cached_synced_at > datetime.now(timezone.utc) - timedelta(hours=6):
         return cached
 
     async def query(dimensions: list[str], limit: int = 1000) -> dict[str, Any]:
@@ -124,18 +127,29 @@ async def sync_performance(user_id: str, project: Project, connection: GoogleCon
         "metadata": {"incomplete": False, "limited_rows": True,
                      "note": "Search Console may omit anonymized and lower-ranked rows. Results contain the rows Google returned."},
     }
-    snapshot = cached or SearchPerformanceSnapshot(
-        user_id=user_id, project_id=str(project.id), connection_id=str(connection.id),
-        site_url=association.site_url, start_date=start.isoformat(), end_date=end.isoformat(),
-        requested_start_date=start.isoformat(), requested_end_date=end.isoformat(),
-    )
-    snapshot.data = data
-    snapshot.actual_start_date = min(actual_dates) if actual_dates else None
-    snapshot.actual_end_date = max(actual_dates) if actual_dates else None
-    snapshot.synced_at = datetime.now(timezone.utc)
-    snapshot.connection_id = str(connection.id)
-    snapshot.site_url = association.site_url
-    await snapshot.save() if cached else await snapshot.insert()
+    synced_at = datetime.now(timezone.utc)
+    snapshot_filter = {"user_id": user_id, "project_id": str(project.id),
+                       "start_date": start.isoformat(), "end_date": end.isoformat()}
+    snapshot_values = {
+        "connection_id": str(connection.id), "site_url": association.site_url,
+        "requested_start_date": start.isoformat(), "requested_end_date": end.isoformat(),
+        "actual_start_date": min(actual_dates) if actual_dates else None,
+        "actual_end_date": max(actual_dates) if actual_dates else None,
+        "synced_at": synced_at, "data": data,
+    }
+    # The compound unique index is the identity. Atomic upsert avoids the
+    # find-then-insert race when API and Celery syncs overlap.
+    collection = SearchPerformanceSnapshot.get_pymongo_collection()
+    await collection.update_one(snapshot_filter, {"$set": snapshot_values,
+                                                   "$setOnInsert": {"user_id": user_id,
+                                                                     "project_id": str(project.id),
+                                                                     "start_date": start.isoformat(),
+                                                                     "end_date": end.isoformat()}}, upsert=True)
+    snapshot = await SearchPerformanceSnapshot.find_one(*[
+        getattr(SearchPerformanceSnapshot, key) == value for key, value in snapshot_filter.items()
+    ])
+    if not snapshot:
+        raise RuntimeError("Performance snapshot upsert completed without a readable snapshot")
     association.last_successful_sync = datetime.now(timezone.utc)
     association.updated_at = association.last_successful_sync
     await association.save()

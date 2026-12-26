@@ -131,7 +131,7 @@ def search_console_sync_job(self, job_id: str, kind: str = "all"):
             logger.warning("Search Console sync failed for job %s (%s)", job_id[:8], type(exc).__name__)
             raise
     try:
-        return asyncio.run(run_connected(operation()))
+        return asyncio.run(run_connected(operation))
     except Exception as exc:
         if self.request.retries >= self.max_retries:
             raise
@@ -173,7 +173,7 @@ def inspect_urls_job(self, job_id: str, urls: list[str], force: bool = False):
             logger.warning("Search Console inspection failed for job %s (%s)", job_id[:8], type(exc).__name__)
             raise
     try:
-        return asyncio.run(run_connected(operation()))
+        return asyncio.run(run_connected(operation))
     except Exception as exc:
         if self.request.retries >= self.max_retries:
             raise

@@ -44,6 +44,15 @@ def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def as_utc(value: datetime | None) -> datetime | None:
+    """Normalize MongoDB datetimes; legacy naive values are stored UTC by this app."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def require_google_config() -> None:
     if not configured():
         raise HTTPException(503, "Google Search Console is not configured. Set the server-side Google OAuth environment variables.")
@@ -164,7 +173,8 @@ async def oauth_callback(code: str | None = None, state: str | None = None, erro
     if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
         return oauth_redirect(frontend + "?google_error=invalid_state")
     stored = await GoogleOAuthState.find_one(GoogleOAuthState.state_hash == hash_state(state))
-    if not stored or stored.consumed_at or stored.expires_at <= now():
+    expires_at = as_utc(stored.expires_at) if stored else None
+    if not stored or stored.consumed_at or not expires_at or expires_at <= now():
         return oauth_redirect(frontend + "?google_error=invalid_state")
     stored.consumed_at = now()
     await stored.save()
@@ -257,6 +267,8 @@ async def properties(connection_id: str, session: str | None = Cookie(default=No
     try:
         result = await google_request(connection, "GET", "https://www.googleapis.com/webmasters/v3/sites")
     except Exception as exc:
+        import logging
+        logging.getLogger(__name__).exception("gsc_performance_failed project=%s view=%s", project_id, view)
         code, message = normalize_google_error(exc)
         raise HTTPException(code, message) from exc
     return {"items": [{"site_url": item.get("siteUrl"), "property_type": property_type(item.get("siteUrl", "")),
@@ -331,7 +343,14 @@ async def performance(project_id: str, period: str = Query("28d", pattern="^(7d|
         code, message = normalize_google_error(exc)
         raise HTTPException(code, message) from exc
     rows = snapshot.data.get(view, [])
-    rows = sorted(rows, key=lambda item: (item.get(sort_by) is None, item.get(sort_by, "")), reverse=order == "desc")
+    def sort_key(item: dict[str, Any]) -> tuple[int, int, float | str]:
+        value = item.get(sort_by)
+        if value is None:
+            return (1, 1, "")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return (0, 0, float(value))
+        return (0, 1, str(value))
+    rows = sorted(rows, key=sort_key, reverse=order == "desc")
     return {"site_url": association.site_url, "period": period,
             "requested_date_range": {"start": snapshot.requested_start_date, "end": snapshot.requested_end_date},
             "actual_date_range": {"start": snapshot.actual_start_date, "end": snapshot.actual_end_date},

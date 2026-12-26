@@ -38,6 +38,14 @@ def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def configured() -> bool:
     return bool(settings.google_oauth_enabled and settings.google_client_id and
                 settings.google_client_secret and settings.google_redirect_uri and
@@ -186,7 +194,8 @@ async def access_token(connection: GoogleConnection) -> str:
     require_configured()
     if connection.status != "connected":
         raise GoogleAPIError(401, connection.last_error or "Reconnect this Google account.")
-    if not connection.expires_at or connection.expires_at <= now() + timedelta(seconds=60):
+    expires_at = as_utc(connection.expires_at)
+    if not expires_at or expires_at <= now() + timedelta(seconds=60):
         return await refresh_connection(connection)
     return decrypt_token(connection.access_token_encrypted)
 
