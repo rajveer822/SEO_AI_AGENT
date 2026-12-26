@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -26,6 +27,7 @@ from app.services.google_search_console import (
     GoogleAPIError, READ_SCOPE, WRITE_SCOPE, authorization_uri,
     configured, create_session_cookie, encrypt_token, exchange_code, hash_state,
     normalize_google_error, revoke_connection, session_user_id, verify_identity_token,
+    verify_userinfo,
 )
 from app.services.search_console import (
     date_range, detect_indexing_issues, generate_recommendations,
@@ -38,6 +40,7 @@ from app.services import source_code
 
 router = APIRouter(prefix="/api/search-console", tags=["Google Search Console"])
 COOKIE_NAME = "seo_gsc_session"
+logger = logging.getLogger(__name__)
 
 
 def now() -> datetime:
@@ -170,6 +173,7 @@ async def authorize_google(project_id: str | None = None,
 async def oauth_callback(code: str | None = None, state: str | None = None, error: str | None = None,
                          state_cookie: str | None = Cookie(default=None, alias="seo_gsc_oauth_state")):
     frontend = settings.frontend_origin.rstrip("/") + "/search-console"
+<<<<<<< HEAD
     if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
         return oauth_redirect(frontend + "?google_error=invalid_state")
     stored = await GoogleOAuthState.find_one(GoogleOAuthState.state_hash == hash_state(state))
@@ -182,9 +186,24 @@ async def oauth_callback(code: str | None = None, state: str | None = None, erro
         return oauth_redirect(frontend + "?google_error=authorization_cancelled")
     if not code:
         return oauth_redirect(frontend + "?google_error=missing_code")
+=======
+>>>>>>> 7ee7e3073816b6842b2ed07626c8b324dd4aa4c8
     try:
+        if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
+            return oauth_redirect(frontend + "?google_error=invalid_state")
+        stored = await GoogleOAuthState.find_one(GoogleOAuthState.state_hash == hash_state(state))
+        if not stored or stored.consumed_at or stored.expires_at <= now():
+            return oauth_redirect(frontend + "?google_error=invalid_state")
+        stored.consumed_at = now()
+        await stored.save()
+        if error:
+            return oauth_redirect(frontend + "?google_error=authorization_cancelled")
+        if not code:
+            return oauth_redirect(frontend + "?google_error=missing_code")
         token_data = await exchange_code(code)
-        identity = await verify_identity_token(token_data["id_token"])
+        identity = (await verify_identity_token(token_data["id_token"])
+                    if token_data.get("id_token")
+                    else await verify_userinfo(token_data["access_token"]))
         if stored.purpose == "login":
             user = await User.find_one(User.email == identity["email"].lower())
             if user and user.google_subject and user.google_subject != identity["sub"]:
@@ -230,6 +249,7 @@ async def oauth_callback(code: str | None = None, state: str | None = None, erro
     except GoogleAPIError as exc:
         return oauth_redirect(frontend + "?google_error=" + quote(str(exc)[:180]))
     except Exception:
+        logger.exception("Google Search Console OAuth callback failed")
         return oauth_redirect(frontend + "?google_error=authorization_failed")
 
 
@@ -340,7 +360,10 @@ async def performance(project_id: str, period: str = Query("28d", pattern="^(7d|
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
+        logger.exception("Search Console performance request failed for project %s", project_id)
         code, message = normalize_google_error(exc)
+        if settings.app_env.lower() in {"development", "local", "test"}:
+            message = f"{message} ({type(exc).__name__}: {str(exc)[:180]})"
         raise HTTPException(code, message) from exc
     rows = snapshot.data.get(view, [])
     def sort_key(item: dict[str, Any]) -> tuple[int, int, float | str]:

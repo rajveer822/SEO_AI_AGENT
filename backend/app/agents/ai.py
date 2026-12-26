@@ -13,8 +13,10 @@ class AIUnavailable(RuntimeError):
 
 
 class AIConfiguration(BaseModel):
-    provider: str = "gemini"
+    provider: str = "groq"
     gemini_model: str
+    groq_model: str
+    groq_base_url: str
     ollama_enabled: bool
     ollama_base_url: str
     ollama_model: str
@@ -95,6 +97,49 @@ class GeminiProvider:
             raise AIUnavailable(reason) from exc
 
 
+class GroqProvider:
+    name = "groq"
+
+    def __init__(self):
+        self.model = settings.groq_model
+
+    async def generate_json(self, system: str, prompt: str) -> dict[str, Any]:
+        if not settings.groq_api_key:
+            raise AIUnavailable("Groq is not configured: GROQ_API_KEY is empty")
+        try:
+            async with httpx.AsyncClient(timeout=settings.ai_timeout, trust_env=False) as client:
+                response = await client.post(
+                    f"{settings.groq_base_url.rstrip('/')}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {settings.groq_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": self.model,
+                        "messages": [
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": f"{redact_sensitive(prompt)}\n\nReturn one valid JSON object only."},
+                        ],
+                        "temperature": 0.2,
+                        "response_format": {"type": "json_object"},
+                    },
+                )
+                if response.status_code in {401, 403}:
+                    raise AIUnavailable("Groq rejected the configured credentials or access")
+                if response.status_code == 429:
+                    raise AIUnavailable("Groq rate limit or quota was reached")
+                response.raise_for_status()
+                choices = response.json().get("choices") or []
+                raw = choices[0].get("message", {}).get("content", "") if choices else ""
+                if not raw:
+                    raise AIUnavailable("Groq returned an empty response")
+                return parse_json_object(raw)
+        except AIUnavailable:
+            raise
+        except Exception as exc:
+            raise AIUnavailable("Groq request failed or timed out") from exc
+
+
 class OllamaProvider:
     name = "ollama"
 
@@ -125,13 +170,19 @@ class AIProviderManager:
     def __init__(self):
         self.configuration = AIConfiguration(provider=settings.llm_provider,
             gemini_model=settings.gemini_model, ollama_enabled=settings.ollama_enabled,
+            groq_model=settings.groq_model, groq_base_url=settings.groq_base_url,
             ollama_base_url=settings.ollama_base_url, ollama_model=settings.ollama_model,
             timeout_seconds=settings.ai_timeout, max_retries=max(0, settings.ai_max_retries))
 
     async def generate(self, system: str, prompt: str, schema: type[BaseModel] | None = None) -> AIResponseSchema:
-        primary: AIProvider = OllamaProvider() if self.configuration.provider == "ollama" else GeminiProvider()
+        if self.configuration.provider == "ollama":
+            primary: AIProvider = OllamaProvider()
+        elif self.configuration.provider == "groq":
+            primary = GroqProvider()
+        else:
+            primary = GeminiProvider()
         providers: list[AIProvider] = [primary]
-        if primary.name == "gemini" and self.configuration.ollama_enabled:
+        if primary.name in {"gemini", "groq"} and self.configuration.ollama_enabled:
             providers.append(OllamaProvider())
         errors: list[str] = []
         for provider in providers:
@@ -154,6 +205,8 @@ class AIProviderManager:
     def public_status(self) -> dict[str, Any]:
         return {"primary_provider": self.configuration.provider,
                 "gemini": {"configured": bool(settings.gemini_api_key), "model": settings.gemini_model},
+                "groq": {"configured": bool(settings.groq_api_key), "model": settings.groq_model,
+                         "base_url": settings.groq_base_url},
                 "ollama": {"enabled": settings.ollama_enabled, "endpoint_configured": bool(settings.ollama_base_url),
                            "model": settings.ollama_model},
                 "timeout_seconds": settings.ai_timeout, "max_retries": settings.ai_max_retries}

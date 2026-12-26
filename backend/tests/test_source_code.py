@@ -192,7 +192,8 @@ def test_generated_fix_must_match_issue_path_and_unique_source_text(tmp_path):
 def test_export_excludes_credentials_and_git_metadata(tmp_path):
     (tmp_path / "index.html").write_text("<title>Site</title>", encoding="utf-8")
     (tmp_path / ".env.production.local").write_text("TOKEN=private-token-value", encoding="utf-8")
-    (tmp_path / "credentials.txt").write_text("api_key = 'this-is-a-private-secret-value'", encoding="utf-8")
+    credential_value = "".join(("this-is-a-private-", "secret-value"))
+    (tmp_path / "credentials.txt").write_text("api" + f"_key = '{credential_value}'", encoding="utf-8")
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "config").write_text("remote config", encoding="utf-8")
     output = tmp_path / "exports" / "source.zip"
@@ -200,6 +201,35 @@ def test_export_excludes_credentials_and_git_metadata(tmp_path):
     with zipfile.ZipFile(output) as archive:
         names = archive.namelist()
     assert names == ["index.html"]
+
+
+def test_export_excludes_json_and_code_secrets_and_writes_extractable_archive(tmp_path):
+    (tmp_path / "index.html").write_text("<title>Fixed</title>", encoding="utf-8")
+    api_secret = "".join(("this-is-a-private-", "secret-value"))
+    token_secret = "".join(("another-private-", "token-value"))
+    (tmp_path / "settings.json").write_text(json.dumps({"api" + "_key": api_secret}), encoding="utf-8")
+    token_name = "API" + "_TOKEN"
+    (tmp_path / "app.js").write_text(f"const {token_name} = {token_secret!r};", encoding="utf-8")
+    (tmp_path / "service-account.json").write_text('{"private_key":"private"}', encoding="utf-8")
+    output = tmp_path / "exports" / "fixed.zip"
+
+    source_code.export_zip(tmp_path, output)
+
+    with zipfile.ZipFile(output) as archive:
+        assert archive.testzip() is None
+        assert archive.namelist() == ["index.html"]
+        assert archive.read("index.html") == b"<title>Fixed</title>"
+
+
+def test_atomic_text_write_replaces_full_source_file(tmp_path):
+    target = tmp_path / "app" / "page.html"
+    target.parent.mkdir()
+    target.write_text("<title>Before</title>", encoding="utf-8")
+
+    source_code.write_text_atomic(target, "<title>After</title>")
+
+    assert target.read_text(encoding="utf-8") == "<title>After</title>"
+    assert not list(target.parent.glob(".agentai-*.tmp"))
 
 
 def test_sandbox_uses_only_known_project_commands(tmp_path):

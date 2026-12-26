@@ -114,9 +114,8 @@ export default function SearchConsolePage() {
       if (period === "custom" && (!customStart || !customEnd)) { setLoaded(true); return; }
       const custom = period === "custom" ? `&start_date=${customStart}&end_date=${customEnd}` : "";
       const suffix = `?period=${period}${custom}${force ? "&force=true" : ""}`;
-      const [performanceResult, trendResult, inspectionResult, sitemapResult, submissionResult, monitorResult, recommendationResult, keywordResult] = await Promise.all([
+      const [performanceResult, inspectionResult, sitemapResult, submissionResult, monitorResult, recommendationResult, keywordResult] = await Promise.all([
         api<Perf>(`/search-console/projects/${selected.projectId}/performance${suffix}`),
-        api<{ items: Row[] }>(`/search-console/projects/${selected.projectId}/performance${suffix}&view=trend&sort_by=date&order=asc&limit=200`),
         api<{ items: Inspection[]; total_inspected_urls: number; discovered_urls: number; discovered_inspected_urls: number; status_counts: Record<string, number> }>(`/search-console/projects/${selected.projectId}/inspections?limit=500`),
         api<{ items: Sitemap[] }>(`/search-console/projects/${selected.projectId}/sitemaps?refresh=${force || sitemaps.length === 0}`),
         api<{ items: SitemapSubmission[] }>(`/search-console/projects/${selected.projectId}/sitemap-submissions?limit=5`),
@@ -125,7 +124,7 @@ export default function SearchConsolePage() {
         api<{ items: KeywordOpportunity[] }>(`/search-console/projects/${selected.projectId}/keyword-opportunities`),
       ]);
       const issueResult = await api<{ items: Issue[] }>(`/search-console/projects/${selected.projectId}/issues?refresh=${force || issues.length === 0}`);
-      setPerf(performanceResult); setTrend(trendResult.items); setInspections(inspectionResult.items);
+      setPerf(performanceResult); setTrend(performanceResult.items); setInspections(inspectionResult.items);
       setInspectionCounts(inspectionResult.status_counts); setDiscoveredCount(inspectionResult.discovered_urls);
       setDiscoveredInspectedCount(inspectionResult.discovered_inspected_urls);
       setIssues(issueResult.items); setSitemaps(sitemapResult.items); setMonitor(monitorResult.configuration);
@@ -200,7 +199,13 @@ export default function SearchConsolePage() {
   const runSync = async () => {
     if (!selected.projectId) return;
     setBusy("sync"); setError("");
-    try { const job = await api<Job>(`/search-console/projects/${selected.projectId}/performance/sync`, { method: "POST" }); await pollJob(job.job_id); await loadDashboard(true); setNotice("Search Console synchronization completed."); }
+    try {
+      // Performance GET performs the real Google Search Analytics sync. Avoid
+      // routing the interactive button through Celery/Redis: if a worker is
+      // unavailable, polling a queued job leaves the UI stuck on “Syncing…”.
+      await loadDashboard(true);
+      setNotice("Search Console synchronization completed.");
+    }
     catch (cause) { setError(cause instanceof Error ? cause.message : "Synchronization failed"); }
     finally { setBusy(""); }
   };

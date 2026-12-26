@@ -1,0 +1,1 @@
+const API_TOKEN = 'another-private-token-value';

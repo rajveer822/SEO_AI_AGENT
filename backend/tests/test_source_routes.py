@@ -86,6 +86,37 @@ async def test_low_risk_batch_approval_records_history(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_low_risk_batch_without_pending_suggestions_is_a_successful_noop(monkeypatch):
+    monkeypatch.setattr(source_routes, "require_fix", lambda _job_id: return_value(
+        FakeDocument(project_id="project", workspace_id="workspace")))
+    monkeypatch.setattr(source_routes.FixSuggestion, "find", lambda *_args: FakeQuery([]))
+    FakeHistory.events = []
+    monkeypatch.setattr(source_routes, "FixHistory", FakeHistory)
+
+    result = await source_routes.approve_fixes("job", source_routes.ApprovePayload(approve_low_risk=True))
+
+    assert result == {"approved": [], "skipped": 0}
+    assert FakeHistory.events == []
+
+
+@pytest.mark.asyncio
+async def test_approval_is_idempotent_for_already_approved_suggestion(monkeypatch):
+    suggestion = FakeDocument(id=ObjectId(), risk="low", status="approved")
+    monkeypatch.setattr(source_routes, "require_fix", lambda _job_id: return_value(
+        FakeDocument(project_id="project", workspace_id="workspace")))
+    monkeypatch.setattr(source_routes.FixSuggestion, "find", lambda *_args: FakeQuery([suggestion]))
+    FakeHistory.events = []
+    monkeypatch.setattr(source_routes, "FixHistory", FakeHistory)
+
+    result = await source_routes.approve_fixes(
+        "job", source_routes.ApprovePayload(suggestion_ids=[str(suggestion.id)]))
+
+    assert result == {"approved": [str(suggestion.id)], "skipped": 0}
+    assert suggestion.status == "approved"
+    assert FakeHistory.events == []
+
+
+@pytest.mark.asyncio
 async def test_diff_preview_contains_before_after_and_unified_diff(tmp_path, monkeypatch):
     path = tmp_path / "index.html"
     path.write_text("<title>Old title</title>", encoding="utf-8")
@@ -99,6 +130,7 @@ async def test_diff_preview_contains_before_after_and_unified_diff(tmp_path, mon
         FakeDocument(root_path=str(tmp_path))))
     monkeypatch.setattr(source_routes.FixSuggestion, "find", lambda *_args: FakeQuery([suggestion]))
     monkeypatch.setattr(source_routes.CodeSnapshot, "find_one", lambda *_args: return_value(None))
+    monkeypatch.setattr(source_routes.CodeSnapshot, "find", lambda *_args: FakeQuery([]))
 
     result = await source_routes.get_fix_diff("job")
 
@@ -119,8 +151,8 @@ async def test_rollback_restores_saved_original_snapshot(tmp_path, monkeypatch):
     change = FakeDocument(status="applied")
     suggestion = FakeDocument(status="applied")
     monkeypatch.setattr(source_routes, "require_fix", lambda _job_id: return_value(job))
-    monkeypatch.setattr(source_routes, "require_workspace", lambda _workspace: return_value(
-        FakeDocument(root_path=str(tmp_path))))
+    workspace = FakeDocument(root_path=str(tmp_path), export_path="previous.zip", export_info={"status": "ready"})
+    monkeypatch.setattr(source_routes, "require_workspace", lambda _workspace: return_value(workspace))
     monkeypatch.setattr(source_routes.CodeSnapshot, "find", lambda *_args: FakeQuery([snapshot]))
     monkeypatch.setattr(source_routes.FileChange, "find_one", lambda *_args: return_value(change))
     monkeypatch.setattr(source_routes.FixSuggestion, "get", lambda *_args: return_value(suggestion))
@@ -134,6 +166,8 @@ async def test_rollback_restores_saved_original_snapshot(tmp_path, monkeypatch):
     assert change.status == "rolled_back"
     assert suggestion.status == "rolled_back"
     assert job.status == "rolled_back"
+    assert workspace.export_path is None
+    assert workspace.export_info["status"] == "not_started"
     assert FakeHistory.events[0]["event"] == "rollback"
 
 

@@ -236,7 +236,14 @@ def apply_source_fixes_job(workspace_id: str, job_id: str, task_id: str, project
         task = await running_task(task_id, project_id, "Applying approved suggestions and preserving snapshots")
         workspace = await SourceWorkspace.get(workspace_id)
         job = await FixJob.find_one(FixJob.job_id == job_id, FixJob.project_id == project_id)
-        current_suggestion = None
+        written_paths: set[str] = set()
+        original_contents: dict[str, str | None] = {}
+        snapshots: list[CodeSnapshot] = []
+        changes: list[FileChange] = []
+        selected: list[FixSuggestion] = []
+        source_file_updates: list[tuple[SourceFile, int, str]] = []
+        created_source_files: list[SourceFile] = []
+        workspace_file_count = workspace.file_count if workspace else 0
         try:
             if not workspace or not job or workspace.project_id != project_id:
                 raise ValueError("Fix job or source workspace no longer exists")
@@ -252,40 +259,78 @@ def apply_source_fixes_job(workspace_id: str, job_id: str, task_id: str, project
             if not selected:
                 raise ValueError("Approve at least one suggestion before applying")
             job.status = "applying"
+            job.error = None
             await job.save()
             root = Path(workspace.root_path)
-            applied_paths = []
+            staged: dict[str, str] = {}
+            plan: list[tuple[FixSuggestion, str, str, str]] = []
             for suggestion in selected:
-                current_suggestion = suggestion
                 target = source_code.safe_join(root, suggestion.file_path)
+                relative = suggestion.file_path
                 if suggestion.change_type == "create":
-                    if target.exists():
+                    if relative in staged or target.exists():
                         raise ValueError(f"A file already exists at {suggestion.file_path}")
-                    before, after = "", suggestion.new_text
-                    target.parent.mkdir(parents=True, exist_ok=True)
+                    before = ""
+                    original_contents[relative] = None
+                    after = suggestion.new_text
                 else:
-                    if not target.is_file() or target.is_symlink():
-                        raise ValueError(f"Source file is unavailable: {suggestion.file_path}")
-                    before = target.read_text(encoding="utf-8")
+                    if relative in staged:
+                        before = staged[relative]
+                    else:
+                        if not target.is_file() or target.is_symlink():
+                            raise ValueError(f"Source file is unavailable: {suggestion.file_path}")
+                        before = target.read_text(encoding="utf-8")
+                        original_contents.setdefault(relative, before)
                     if before.count(suggestion.old_text) != 1:
                         raise ValueError(f"Source file changed since review: {suggestion.file_path}")
                     after = before.replace(suggestion.old_text, suggestion.new_text, 1)
-                await CodeSnapshot(project_id=project_id, workspace_id=workspace_id, job_id=job_id,
-                                   suggestion_id=str(suggestion.id), file_path=suggestion.file_path,
-                                   original_content=before, modified_content=after).insert()
-                target.write_text(after, encoding="utf-8", newline="")
-                await FileChange(project_id=project_id, workspace_id=workspace_id, job_id=job_id,
-                                 suggestion_id=str(suggestion.id), file_path=suggestion.file_path,
-                                 original_content=before, modified_content=after).insert()
+                staged[relative] = after
+                plan.append((suggestion, relative, before, after))
+
+            for suggestion, relative, before, after in plan:
+                snapshot = CodeSnapshot(project_id=project_id, workspace_id=workspace_id, job_id=job_id,
+                                        suggestion_id=str(suggestion.id), file_path=relative,
+                                        original_content=before, modified_content=after)
+                await snapshot.insert()
+                snapshots.append(snapshot)
+                source_code.write_text_atomic(source_code.safe_join(root, relative), after)
+                written_paths.add(relative)
+                change = FileChange(project_id=project_id, workspace_id=workspace_id, job_id=job_id,
+                                    suggestion_id=str(suggestion.id), file_path=relative,
+                                    original_content=before, modified_content=after)
+                await change.insert()
+                changes.append(change)
+
+            source_rows = await SourceFile.find(SourceFile.workspace_id == workspace_id).to_list()
+            rows_by_path = {item.path: item for item in source_rows}
+            added_files = 0
+            for relative, content in staged.items():
+                encoded = content.encode("utf-8")
+                row = rows_by_path.get(relative)
+                if row:
+                    source_file_updates.append((row, row.size, row.sha256))
+                    row.size = len(encoded)
+                    row.sha256 = hashlib.sha256(encoded).hexdigest()
+                    await row.save()
+                else:
+                    row = SourceFile(project_id=project_id, workspace_id=workspace_id, path=relative,
+                                     size=len(encoded), sha256=hashlib.sha256(encoded).hexdigest(),
+                                     language=Path(relative).suffix.lower().lstrip(".") or "unknown")
+                    await row.insert()
+                    created_source_files.append(row)
+                    rows_by_path[relative] = row
+                    added_files += 1
+            workspace.file_count = len(source_rows) + added_files
+            workspace.export_path = None
+            workspace.export_info = {**workspace.export_info, "status": "not_started", "error": None}
+            workspace.updated_at = datetime.now(timezone.utc)
+            await workspace.save()
+
+            for suggestion in selected:
                 suggestion.status = "applied"
                 suggestion.updated_at = datetime.now(timezone.utc)
                 await suggestion.save()
-                applied_paths.append(suggestion.file_path)
-                job.modified_files = sorted(set(applied_paths))
-                job.updated_at = datetime.now(timezone.utc)
-                await job.save()
-                current_suggestion = None
-            job.modified_files = sorted(set(applied_paths))
+            job.modified_files = sorted(set(job.modified_files or []) | set(staged))
             job.status, job.updated_at = "completed", datetime.now(timezone.utc)
             await job.save()
             await FixHistory(project_id=project_id, workspace_id=workspace_id, job_id=job_id, event="fixes_applied",
@@ -294,13 +339,52 @@ def apply_source_fixes_job(workspace_id: str, job_id: str, task_id: str, project
             await set_task(task, "completed", 100, "Approved changes applied locally and remain uncommitted", job_id)
             return job_id
         except Exception as exc:
-            if current_suggestion and current_suggestion.status == "approved":
-                current_suggestion.status = "failed"
-                current_suggestion.updated_at = datetime.now(timezone.utc)
+            if workspace:
+                root = Path(workspace.root_path)
+                for relative in written_paths:
+                    try:
+                        target = source_code.safe_join(root, relative)
+                        original = original_contents.get(relative)
+                        if original is None:
+                            target.unlink(missing_ok=True)
+                        else:
+                            source_code.write_text_atomic(target, original)
+                    except (OSError, ValueError):
+                        pass
+                for change in changes:
+                    try:
+                        await change.delete()
+                    except Exception:
+                        pass
+                for snapshot in snapshots:
+                    try:
+                        await snapshot.delete()
+                    except Exception:
+                        pass
+                for row in created_source_files:
+                    try:
+                        await row.delete()
+                    except Exception:
+                        pass
+                for row, old_size, old_sha256 in source_file_updates:
+                    try:
+                        row.size, row.sha256 = old_size, old_sha256
+                        await row.save()
+                    except Exception:
+                        pass
+                workspace.file_count = workspace_file_count
                 try:
-                    await current_suggestion.save()
+                    await workspace.save()
                 except Exception:
                     pass
+            for suggestion in selected:
+                if suggestion.status == "applied":
+                    suggestion.status = "approved"
+                    suggestion.updated_at = datetime.now(timezone.utc)
+                    try:
+                        await suggestion.save()
+                    except Exception:
+                        pass
             if job:
                 job.status, job.error = "failed", str(exc)[:300]
                 job.updated_at = datetime.now(timezone.utc)

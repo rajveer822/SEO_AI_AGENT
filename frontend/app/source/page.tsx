@@ -40,7 +40,7 @@ const wait = (ms: number) => new Promise((resolve) => window.setTimeout(resolve,
 const prettyStatus = (value: string) => ({
   not_started: "Not Started", in_progress: "In Progress", completed: "Completed", failed: "Failed",
   partial_success: "Partially Completed", pending_approval: "Awaiting Approval", no_fixes_needed: "No Fixes Needed",
-  fixed: "Fixed", pending: "Pending", skipped: "Skipped", unresolved: "Unresolved", rolled_back: "Rolled Back",
+  fixed: "Fixed", passed: "Passed", running: "Running", pending: "Pending", skipped: "Skipped", unresolved: "Unresolved", rolled_back: "Rolled Back",
   partial: "Partially Run", not_run: "Not Run",
 }[value] || value.replaceAll("_", " "));
 
@@ -119,6 +119,7 @@ export default function SourceWorkspacePage() {
     const value = await api<FixJob>(`/fixes/${id}`);
     setActiveFix(value);
     setFixes((current) => [value, ...current.filter((item) => item.job_id !== id)]);
+    setSelectedSuggestions((current) => current.filter((suggestionId) => value.suggestions.some((item) => item.id === suggestionId && item.status === "suggested")));
     if (workspaceId) {
       const nextSummary = await api<FixSummary>(`/source/${workspaceId}/summary?job_id=${encodeURIComponent(id)}`);
       setSummary(nextSummary);
@@ -187,7 +188,6 @@ export default function SourceWorkspacePage() {
     const timer = window.setInterval(() => { void loadJob(activeFix.job_id).catch(() => undefined); }, 1800);
     return () => window.clearInterval(timer);
   }, [activeFix?.job_id, activeFix?.status, loadJob]);
-
   const act = async (label: string, action: () => Promise<void>) => {
     setBusy(label); setMessage(""); setError("");
     try { await action(); }
@@ -229,15 +229,25 @@ export default function SourceWorkspacePage() {
   const approve = () => act("Saving approval…", async () => {
     if (!activeFix) return;
     const chosen = activeFix.suggestions.filter((item) => selectedSuggestions.includes(item.id));
+    if (!chosen.length) throw new Error("Select a pending suggestion to approve.");
     const risky = chosen.some((item) => item.risk !== "low");
-    if (risky && !window.confirm("Some selected suggestions have medium or high risk. Approve these code changes for application?")) return;
-    await api(`/fixes/${activeFix.job_id}/approve`, { method: "POST", body: JSON.stringify({ suggestion_ids: selectedSuggestions, approve_risky: risky }) });
-    await loadJob(activeFix.job_id); setSelectedSuggestions([]);
+    if (risky && !window.confirm("Some selected suggestions have medium or high risk. Approve these code changes for application?")) {
+      setMessage("Approval cancelled. No suggestions were changed.");
+      return;
+    }
+    const result = await api<{ approved: string[] }>(`/fixes/${activeFix.job_id}/approve`, { method: "POST", body: JSON.stringify({ suggestion_ids: chosen.map((item) => item.id), approve_risky: risky }) });
+    await loadJob(activeFix.job_id);
+    setSelectedSuggestions([]);
+    setMessage(`${result.approved.length} suggestion(s) approved.`);
   });
   const reject = () => act("Rejecting suggestions…", async () => {
     if (!activeFix) return;
-    await api(`/fixes/${activeFix.job_id}/reject`, { method: "POST", body: JSON.stringify({ suggestion_ids: selectedSuggestions }) });
-    await loadJob(activeFix.job_id); setSelectedSuggestions([]);
+    const chosen = activeFix.suggestions.filter((item) => item.status === "suggested" && selectedSuggestions.includes(item.id));
+    if (!chosen.length) throw new Error("Select a pending suggestion to reject.");
+    const result = await api<{ rejected: string[] }>(`/fixes/${activeFix.job_id}/reject`, { method: "POST", body: JSON.stringify({ suggestion_ids: chosen.map((item) => item.id) }) });
+    await loadJob(activeFix.job_id);
+    setSelectedSuggestions([]);
+    setMessage(`${result.rejected.length} suggestion(s) rejected. Rejected suggestions cannot be applied.`);
   });
   const apply = () => act("Applying approved changes…", async () => {
     if (!activeFix) return;
@@ -256,21 +266,20 @@ export default function SourceWorkspacePage() {
   });
   const sandboxRun = () => act("Running isolated Docker checks…", async () => {
     if (!activeFix) return;
-    const health = await api<{ docker?: { status: string; message: string } }>("/health");
-    if (health.docker && health.docker.status !== "operational") {
-      throw new Error(health.docker.message || ({
-        cli_missing: "Docker CLI is missing from the Celery worker. Rebuild the worker image.",
-        daemon_unavailable: "Docker daemon is unavailable to the worker. Check Docker Desktop and the socket mount.",
-        permission_denied: "The worker cannot access the Docker socket. Set DOCKER_GID to the socket group and recreate the worker.",
-      } as Record<string, string>)[health.docker.status] || "Docker sandbox is unavailable. Check Celery worker and Docker status.");
-    }
-    const result = await api<{ run_id: string }>(`/sandbox/${activeFix.job_id}/run`, { method: "POST" });
-    for (let attempt = 0; attempt < 210; attempt++) {
-      const response = await api<{ items: { status: string; error: string | null }[] }>(`/sandbox/${activeFix.job_id}/results`);
-      const current = response.items.find((item) => item.status === "running" || item.status === "queued") || response.items[0];
-      if (current && current.status !== "running" && current.status !== "queued") {
-        if (current.status === "failed" && current.error) throw new Error(current.error);
-        setRefresh((n) => n + 1); await loadJob(activeFix.job_id); return;
+    const result = await api<{ run_id: string; status: string }>(`/sandbox/${activeFix.job_id}/run`, { method: "POST" });
+    setSummary((current) => current ? { ...current, verification: { ...current.verification, status: "pending", run_id: result.run_id, exit_code: null, duration_seconds: null, error: null, commands: [], results: [], output: "" } } : current);
+    for (let attempt = 0; attempt < 420; attempt++) {
+      const response = await api<{ items: { id: string; status: string; error: string | null; exit_code: number | null; duration_seconds: number | null; commands: string[]; output: string }[] }>(`/sandbox/${activeFix.job_id}/results`);
+      const current = response.items.find((item) => item.id === result.run_id);
+      if (current) {
+        const status = current.status === "queued" ? "pending" : current.status === "completed" ? "passed" : current.status;
+        setSummary((summaryValue) => summaryValue ? { ...summaryValue, verification: { ...summaryValue.verification, status, run_id: current.id, exit_code: current.exit_code, duration_seconds: current.duration_seconds, error: current.error, commands: current.commands, output: current.output } } : summaryValue);
+        if (current.status === "completed" || current.status === "failed") {
+          setRefresh((n) => n + 1);
+          await loadJob(activeFix.job_id);
+          if (current.status === "failed") throw new Error(current.error || "Docker verification failed. Review the recorded command output.");
+          return;
+        }
       }
       await wait(1500);
     }
@@ -317,11 +326,11 @@ export default function SourceWorkspacePage() {
   const uploadStep = !workspace ? (workspaceTask && ["pending", "running"].includes(workspaceTask.status) ? "in_progress" : "not_started") : workspace.status === "failed" ? "failed" : ["extracting", "cloning"].includes(workspace.status) ? "in_progress" : "completed";
   const analysisStep = summary?.analysis.status === "completed" ? "completed" : workspace?.status === "analyzing" ? "in_progress" : workspace?.status === "failed" ? "failed" : "not_started";
   const issueStep = summary?.analysis.status === "completed" ? "completed" : "not_started";
-  const verificationStep = summary?.verification.status === "completed"
-    ? summary.verification.exit_code === 0 ? "completed" : "partial_success"
+  const verificationStep = summary?.verification.status === "passed"
+    ? "completed"
     : summary?.verification.status === "failed" ? "failed"
       : summary?.verification.status === "partial" ? "partial_success"
-      : ["queued", "running"].includes(summary?.verification.status || "") ? "in_progress" : "not_started";
+      : ["pending", "running"].includes(summary?.verification.status || "") ? "in_progress" : "not_started";
   const exportStep = summary?.export.status === "ready" ? "completed"
     : summary?.export.status === "processing" ? "in_progress"
       : summary?.export.status === "failed" ? "failed" : "not_started";
@@ -381,7 +390,7 @@ export default function SourceWorkspacePage() {
       {activeFix && <Panel className="source-fix-panel"><div className="panel-heading"><div><p className="eyebrow">CODE REVIEW · {activeFix.job_id.slice(0, 8)}</p><h2>Review suggested changes</h2><p className="source-note">Status: {activeFix.status}{activeFix.local_branch ? ` · local branch ${activeFix.local_branch}` : ""}</p></div><button className="button button-quiet" onClick={() => void loadJob(activeFix.job_id)}><RefreshCw size={14} />Refresh</button></div>
         {activeFix.error && <div className="alert-error">{activeFix.error}</div>}
         <div className="source-suggestion-list">{activeFix.suggestions.map((suggestion) => { const related = [...(analysis?.issues || []), ...(analysis?.audit_issues || [])].find((item) => item.id === suggestion.issue_id); return <article className="source-suggestion" key={suggestion.id}><div className="source-suggestion-head"><label><input type="checkbox" checked={selectedSuggestions.includes(suggestion.id)} disabled={suggestion.status !== "suggested"} onChange={(event) => setSelectedSuggestions((current) => event.target.checked ? [...current, suggestion.id] : current.filter((id) => id !== suggestion.id))} /><strong>{suggestion.file_path}</strong></label><span className={`source-risk ${suggestion.risk}`}>{suggestion.risk} risk</span><span className="source-status">{suggestion.status}</span></div>{related && <p className="source-related-issue">Related issue: {related.title}{related.file_path ? ` · ${related.file_path}:${related.line || 1}` : ""}</p>}<p>{suggestion.explanation}</p><pre>{suggestion.diff || "No line diff available"}</pre><details className="source-before-after"><summary>View original and modified file previews{suggestion.preview_truncated ? " (truncated)" : ""}</summary><div><strong>Original file</strong><pre>{suggestion.original_file || "(new file)"}</pre></div><div><strong>Modified file</strong><pre>{suggestion.modified_file}</pre></div></details><button className="button button-small button-quiet" disabled={!!busy} onClick={() => void regenerate(suggestion.issue_id)}>Regenerate this suggestion</button></article>; })}{!activeFix.suggestions.length && <p className="source-note">This job has no suggestions yet.</p>}</div>
-        <div className="source-action-row"><button className="button button-quiet" disabled={!selectedSuggestions.length || !!busy} onClick={() => void approve()}>Approve selected</button><button className="button button-quiet" disabled={!!busy} onClick={() => void act("Approving low-risk suggestions…", async () => { if (!activeFix) return; await api(`/fixes/${activeFix.job_id}/approve`, { method: "POST", body: JSON.stringify({ suggestion_ids: [], approve_low_risk: true }) }); await loadJob(activeFix.job_id); })}>Approve low-risk batch</button><button className="button button-quiet" disabled={!selectedSuggestions.length || !!busy} onClick={() => void reject()}><X size={14} />Reject selected</button><button className="button button-primary" disabled={!activeFix.suggestions.some((item) => item.status === "approved") || !!busy} onClick={() => void apply()}><Check size={14} />Apply approved</button><button className="button button-quiet" disabled={!activeFix.modified_files.length || !!busy} onClick={() => void sandboxRun()}><Play size={14} />Run Docker checks</button><button className="button button-quiet" disabled={!activeFix.modified_files.length || !!busy} onClick={() => void rollback()}><RotateCcw size={14} />Rollback</button></div>
+        <div className="source-action-row"><button className="button button-quiet" disabled={!selectedSuggestions.some((id) => activeFix.suggestions.some((item) => item.id === id && item.status === "suggested")) || !!busy} onClick={() => void approve()}>Approve selected</button><button className="button button-quiet" disabled={!activeFix.suggestions.some((item) => item.status === "suggested" && item.risk === "low") || !!busy} onClick={() => void act("Approving low-risk suggestions…", async () => { if (!activeFix) return; const result = await api<{ approved: string[] }>(`/fixes/${activeFix.job_id}/approve`, { method: "POST", body: JSON.stringify({ suggestion_ids: [], approve_low_risk: true }) }); await loadJob(activeFix.job_id); setSelectedSuggestions([]); setMessage(result.approved.length ? `${result.approved.length} low-risk suggestion(s) approved.` : "No pending low-risk suggestions were available."); })}>Approve low-risk batch</button><button className="button button-quiet" disabled={!selectedSuggestions.some((id) => activeFix.suggestions.some((item) => item.id === id && item.status === "suggested")) || !!busy} onClick={() => void reject()}><X size={14} />Reject selected</button><button className="button button-primary" disabled={!activeFix.suggestions.some((item) => item.status === "approved") || !!busy} onClick={() => void apply()}><Check size={14} />Apply approved</button><button className="button button-quiet" disabled={!activeFix.modified_files.length || ["applying", "testing"].includes(activeFix.status) || !!busy} onClick={() => void sandboxRun()}><Play size={14} />Run Docker checks</button><button className="button button-quiet" disabled={!activeFix.modified_files.length || !!busy} onClick={() => void rollback()}><RotateCcw size={14} />Rollback</button></div>
         {activeFix.test_results && activeFix.test_results.length > 0 && <div className="source-test-results">{activeFix.test_results.map((result, index) => <div key={`${result.command}-${index}`}><strong>{result.command}</strong><span className={result.exit_code === 0 ? "test-passed" : result.exit_code === null ? "" : "test-failed"}>{result.exit_code === 0 ? "Passed" : result.exit_code === null ? "Not run" : `Exit ${result.exit_code}`}</span></div>)}</div>}
       </Panel>}
       {fixes.length > 0 && <Panel><div className="panel-heading"><div><p className="eyebrow">FIX HISTORY</p><h2>Previous code fix jobs</h2></div><ChevronDown size={17} className="heading-icon" /></div><div className="source-history-list">{fixes.map((item) => <button key={item.job_id} onClick={() => void loadJob(item.job_id)}><span>{item.job_id.slice(0, 8)}</span><strong>{item.status}</strong><small>{item.modified_files.length} changed files</small></button>)}</div></Panel>}

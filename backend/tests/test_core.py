@@ -116,17 +116,18 @@ async def test_ollama_provider_sends_json_request(monkeypatch):
 async def test_provider_fallback_records_ollama(monkeypatch):
     import app.agents.ai as module
 
-    class BrokenGemini:
-        name, model = "gemini", "gemini-test"
+    class BrokenGroq:
+        name, model = "groq", "groq-test"
         async def generate_json(self, system, prompt): raise AIUnavailable("quota")
 
     class WorkingOllama:
         name, model = "ollama", "local-test"
         async def generate_json(self, system, prompt): return {"result": "grounded"}
 
-    monkeypatch.setattr(module, "GeminiProvider", BrokenGemini)
+    monkeypatch.setattr(module, "GroqProvider", BrokenGroq)
     monkeypatch.setattr(module, "OllamaProvider", WorkingOllama)
     manager = AIProviderManager()
+    manager.configuration.provider = "groq"
     manager.configuration.ollama_enabled = True
     result = await manager.generate("system", "prompt")
     assert result.provider == "ollama"

@@ -144,23 +144,30 @@ def suggestion_out(item: FixSuggestion) -> dict[str, Any]:
             "status": item.status, "created_at": item.created_at}
 
 
-async def suggestion_review_out(item: FixSuggestion, workspace: SourceWorkspace) -> dict[str, Any]:
-    before = after = ""
-    snapshot = await CodeSnapshot.find_one(CodeSnapshot.suggestion_id == str(item.id))
-    if snapshot:
-        before, after = snapshot.original_content, snapshot.modified_content
-    else:
-        try:
-            target = source_code.safe_join(Path(workspace.root_path), item.file_path)
-            if item.change_type == "create":
-                after = item.new_text
-            elif target.is_file() and not target.is_symlink():
-                before = target.read_text(encoding="utf-8")
-                after = before.replace(item.old_text, item.new_text, 1) if before.count(item.old_text) == 1 else before
-        except (OSError, UnicodeDecodeError, ValueError):
-            before, after = item.old_text, item.new_text
-    return {**suggestion_out(item), "original_file": before[:40000], "modified_file": after[:40000],
-            "preview_truncated": len(before) > 40000 or len(after) > 40000}
+async def suggestions_review_out(items: list[FixSuggestion], workspace: SourceWorkspace) -> list[dict[str, Any]]:
+    if not items:
+        return []
+    suggestion_ids = [str(item.id) for item in items]
+    snapshots = await CodeSnapshot.find({"suggestion_id": {"$in": suggestion_ids}}).to_list()
+    snapshots_by_id = {item.suggestion_id: item for item in snapshots}
+    output = []
+    for item in items:
+        snapshot = snapshots_by_id.get(str(item.id))
+        before = snapshot.original_content if snapshot else ""
+        after = snapshot.modified_content if snapshot else ""
+        if not snapshot:
+            try:
+                target = source_code.safe_join(Path(workspace.root_path), item.file_path)
+                if item.change_type == "create":
+                    after = item.new_text
+                elif target.is_file() and not target.is_symlink():
+                    before = target.read_text(encoding="utf-8")
+                    after = before.replace(item.old_text, item.new_text, 1) if before.count(item.old_text) == 1 else before
+            except (OSError, UnicodeDecodeError, ValueError):
+                before, after = item.old_text, item.new_text
+        output.append({**suggestion_out(item), "original_file": before[:40000], "modified_file": after[:40000],
+                       "preview_truncated": len(before) > 40000 or len(after) > 40000})
+    return output
 
 
 def build_fix_summary(workspace: SourceWorkspace, project_name: str, job: FixJob | None,
@@ -219,7 +226,7 @@ def build_fix_summary(workspace: SourceWorkspace, project_name: str, job: FixJob
     elif job_status == "failed":
         final_status = "partial_success" if applied or fixed_issues else "failed"
     elif job_status == "completed":
-        final_status = "completed" if not (failed or skipped or pending or unresolved or verification.get("status") in {"failed", "partial"}) else "partial_success"
+        final_status = "completed" if not (failed or skipped or pending or unresolved or verification.get("status") in {"failed", "partial", "not_run"}) else "partial_success"
     elif job_status == "rejected":
         final_status = "partial_success" if skipped else "failed"
     else:
@@ -559,42 +566,45 @@ async def source_fix_summary(workspace_id: str, job_id: str | None = None):
 
     current_keys: set[tuple[str, str]] = set()
     current_analysis_error = ""
-    if analysis and Path(workspace.root_path).is_dir():
-        try:
-            current_files = source_code.list_project_files(Path(workspace.root_path))
-            current = source_code.analyze_source(Path(workspace.root_path), current_files)
-            current_keys = {(item.get("rule", ""), item.get("file_path", "")) for item in current.get("issues", [])}
-        except (OSError, ValueError) as exc:
-            current_analysis_error = str(exc)[:300]
-            current_keys = {(item.get("rule", ""), item.get("file_path", ""))
-                            for item in analysis.get("issues", []) if item.get("file_path")}
-
     suggestions = []
     changes: list[FileChange] = []
     verification = {"status": "not_started", "run_id": None, "exit_code": None,
                     "duration_seconds": None, "error": None, "commands": [], "results": [], "output": ""}
     if job:
         stored_suggestions = await FixSuggestion.find(FixSuggestion.job_id == job.job_id).sort("created_at").to_list()
-        for item in stored_suggestions:
-            reviewed = await suggestion_review_out(item, workspace)
+        suggestions = await suggestions_review_out(stored_suggestions, workspace)
+        for reviewed in suggestions:
             for key in ("old_text", "new_text", "original_file", "modified_file", "diff", "explanation"):
                 reviewed[key] = redact_sensitive(str(reviewed.get(key, "")))
-            suggestions.append(reviewed)
         changes = await FileChange.find(FileChange.job_id == job.job_id).sort("created_at").to_list()
         runs = await SandboxRun.find(SandboxRun.job_id == job.job_id).sort("-created_at").limit(1).to_list()
         if runs:
             run = runs[0]
             result_rows = job.test_results or []
-            verification_status = run.status
+            verification_status = {"queued": "pending", "running": "running", "completed": "passed",
+                                   "failed": "failed"}.get(run.status, run.status)
             if run.status == "completed":
-                if result_rows and all(item.get("exit_code") is None for item in result_rows):
+                if not result_rows or all(item.get("exit_code") is None for item in result_rows):
                     verification_status = "not_run"
                 elif any(item.get("exit_code") is None for item in result_rows):
                     verification_status = "partial"
+                elif run.exit_code != 0:
+                    verification_status = "failed"
             verification = {"status": verification_status, "run_id": str(run.id), "exit_code": run.exit_code,
                             "duration_seconds": run.duration_seconds, "error": run.error,
                             "commands": run.commands, "results": result_rows,
                             "output": redact_sensitive(run.output)}
+
+    if analysis:
+        current_keys = {(item.get("rule", ""), item.get("file_path", ""))
+                        for item in analysis.get("issues", []) if item.get("file_path")}
+        if any(item.status == "applied" for item in changes) and Path(workspace.root_path).is_dir():
+            try:
+                current_files = source_code.list_project_files(Path(workspace.root_path))
+                current = source_code.analyze_source(Path(workspace.root_path), current_files)
+                current_keys = {(item.get("rule", ""), item.get("file_path", "")) for item in current.get("issues", [])}
+            except (OSError, ValueError) as exc:
+                current_analysis_error = str(exc)[:300]
 
     project = await Project.get(workspace.project_id)
     export_path = Path(workspace.export_path) if workspace.export_path else None
@@ -645,7 +655,7 @@ async def get_fix_job(job_id: str):
             "status": job.status, "source_type": job.source_type, "local_branch": job.local_branch,
             "provider": job.provider, "model": job.model, "modified_files": job.modified_files,
             "test_results": job.test_results, "error": job.error,
-            "suggestions": [await suggestion_review_out(item, workspace) for item in suggestions], "created_at": job.created_at}
+            "suggestions": await suggestions_review_out(suggestions, workspace), "created_at": job.created_at}
 
 
 @router.get("/source/{workspace_id}/fixes")
@@ -662,7 +672,7 @@ async def get_fix_diff(job_id: str):
     job = await require_fix(job_id)
     workspace = await require_workspace(job.workspace_id)
     suggestions = await FixSuggestion.find(FixSuggestion.job_id == job_id).sort("file_path").to_list()
-    return {"job_id": job_id, "diffs": [await suggestion_review_out(item, workspace) for item in suggestions]}
+    return {"job_id": job_id, "diffs": await suggestions_review_out(suggestions, workspace)}
 
 
 @router.post("/fixes/{job_id}/regenerate", status_code=202)
@@ -690,37 +700,52 @@ async def regenerate_fix(job_id: str, payload: RegeneratePayload):
 @router.post("/fixes/{job_id}/approve")
 async def approve_fixes(job_id: str, payload: ApprovePayload):
     job = await require_fix(job_id)
-    pending = await FixSuggestion.find(FixSuggestion.job_id == job_id, FixSuggestion.status == "suggested").to_list()
-    selected = [item for item in pending if str(item.id) in payload.suggestion_ids]
+    items = await FixSuggestion.find(FixSuggestion.job_id == job_id).to_list()
+    requested = set(payload.suggestion_ids)
+    pending = [item for item in items if item.status == "suggested"]
+    selected = [item for item in pending if str(item.id) in requested]
     if payload.approve_low_risk:
         selected.extend(item for item in pending if item.risk == "low" and item not in selected)
-    if not selected:
-        raise HTTPException(422, "Select suggestions or request approval of low-risk suggestions")
+    already_approved = [item for item in items if item.status == "approved" and str(item.id) in requested]
+    if payload.approve_low_risk:
+        already_approved.extend(item for item in items if item.status == "approved" and item.risk == "low"
+                                 and item not in already_approved)
+    if not selected and not already_approved and not payload.approve_low_risk:
+        raise HTTPException(422, "Select suggestions to approve")
     if any(item.risk != "low" for item in selected) and not payload.approve_risky:
         raise HTTPException(409, "Medium or high-risk suggestions require explicit approval")
     for item in selected:
         item.status, item.updated_at = "approved", now()
         await item.save()
-    await FixHistory(project_id=job.project_id, workspace_id=job.workspace_id, job_id=job_id,
-                     event="suggestions_approved", details={"suggestion_ids": [str(item.id) for item in selected]}).insert()
-    return {"approved": [str(item.id) for item in selected]}
+    if selected:
+        await FixHistory(project_id=job.project_id, workspace_id=job.workspace_id, job_id=job_id,
+                         event="suggestions_approved", details={"suggestion_ids": [str(item.id) for item in selected]}).insert()
+    approved_ids = list(dict.fromkeys(str(item.id) for item in [*already_approved, *selected]))
+    return {"approved": approved_ids, "skipped": max(0, len(requested) - len(approved_ids)) if requested else 0}
 
 
 @router.post("/fixes/{job_id}/reject")
 async def reject_fixes(job_id: str, payload: RejectPayload):
     job = await require_fix(job_id)
-    items = await FixSuggestion.find(FixSuggestion.job_id == job_id, FixSuggestion.status == "suggested").to_list()
-    selected = [item for item in items if str(item.id) in payload.suggestion_ids] if payload.suggestion_ids else items
+    if not payload.suggestion_ids:
+        raise HTTPException(422, "Select suggestions to reject")
+    items = await FixSuggestion.find(FixSuggestion.job_id == job_id).to_list()
+    selected = [item for item in items if item.status == "suggested" and str(item.id) in payload.suggestion_ids]
+    already_rejected = [item for item in items if item.status == "rejected" and str(item.id) in payload.suggestion_ids]
+    if not selected and not already_rejected:
+        raise HTTPException(422, "No pending suggestions matched the selection")
     for item in selected:
         item.status, item.updated_at = "rejected", now()
         await item.save()
-    if selected and not await FixSuggestion.find(FixSuggestion.job_id == job_id, FixSuggestion.status == "suggested").count():
-        job.status = "rejected"
+    if selected:
+        pending = await FixSuggestion.find(FixSuggestion.job_id == job_id, FixSuggestion.status == "suggested").count()
+        approved = await FixSuggestion.find(FixSuggestion.job_id == job_id, FixSuggestion.status == "approved").count()
+        job.status = "awaiting_approval" if pending or approved else "rejected"
         job.updated_at = now()
         await job.save()
-    await FixHistory(project_id=job.project_id, workspace_id=job.workspace_id, job_id=job_id,
-                     event="suggestions_rejected", details={"suggestion_ids": [str(item.id) for item in selected]}).insert()
-    return {"rejected": [str(item.id) for item in selected]}
+        await FixHistory(project_id=job.project_id, workspace_id=job.workspace_id, job_id=job_id,
+                         event="suggestions_rejected", details={"suggestion_ids": [str(item.id) for item in selected]}).insert()
+    return {"rejected": list(dict.fromkeys(str(item.id) for item in [*already_rejected, *selected]))}
 
 
 @router.post("/fixes/{job_id}/apply", status_code=202)
@@ -769,6 +794,10 @@ async def rollback_fixes(job_id: str, payload: RollbackPayload = RollbackPayload
         restored.append(snapshot.suggestion_id)
     job.status, job.updated_at = "rolled_back", now()
     await job.save()
+    workspace.export_path = None
+    workspace.export_info = {**workspace.export_info, "status": "not_started", "error": None}
+    workspace.updated_at = now()
+    await workspace.save()
     await FixHistory(project_id=job.project_id, workspace_id=job.workspace_id, job_id=job_id,
                      event="rollback", details={"suggestion_ids": restored}).insert()
     return {"rolled_back": restored}
@@ -806,6 +835,15 @@ async def get_sandbox_results(job_id: str):
 @router.post("/source/{workspace_id}/export", status_code=202)
 async def export_workspace(workspace_id: str):
     workspace = await require_workspace(workspace_id)
+    jobs = await FixJob.find(FixJob.workspace_id == workspace_id).sort("-created_at").limit(1).to_list()
+    if jobs:
+        job = jobs[0]
+        if job.status in {"generating", "applying", "testing"}:
+            raise HTTPException(409, "Wait for the current fix or verification task to finish before exporting")
+        awaiting_apply = await FixSuggestion.find(FixSuggestion.job_id == job.job_id,
+                                                   FixSuggestion.status == "approved").count()
+        if awaiting_apply:
+            raise HTTPException(409, "Apply all approved suggestions before creating the fixed ZIP")
     task = await create_task(workspace.project_id, "source_export")
     workspace.task_id = task.task_id
     workspace.export_info = {**workspace.export_info, "status": "processing", "error": None}

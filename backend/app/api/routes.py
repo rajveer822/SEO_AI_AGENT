@@ -343,7 +343,8 @@ async def ai_status():
 @router.get("/ai/providers")
 async def ai_providers():
     status = ai_manager.public_status()
-    return {"providers": [{"name": "gemini", **status["gemini"]}, {"name": "ollama", **status["ollama"]}],
+    return {"providers": [{"name": "groq", **status["groq"]}, {"name": "gemini", **status["gemini"]},
+                          {"name": "ollama", **status["ollama"]}],
             "primary": status["primary_provider"]}
 
 
