@@ -173,26 +173,12 @@ async def authorize_google(project_id: str | None = None,
 async def oauth_callback(code: str | None = None, state: str | None = None, error: str | None = None,
                          state_cookie: str | None = Cookie(default=None, alias="seo_gsc_oauth_state")):
     frontend = settings.frontend_origin.rstrip("/") + "/search-console"
-<<<<<<< HEAD
-    if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
-        return oauth_redirect(frontend + "?google_error=invalid_state")
-    stored = await GoogleOAuthState.find_one(GoogleOAuthState.state_hash == hash_state(state))
-    expires_at = as_utc(stored.expires_at) if stored else None
-    if not stored or stored.consumed_at or not expires_at or expires_at <= now():
-        return oauth_redirect(frontend + "?google_error=invalid_state")
-    stored.consumed_at = now()
-    await stored.save()
-    if error:
-        return oauth_redirect(frontend + "?google_error=authorization_cancelled")
-    if not code:
-        return oauth_redirect(frontend + "?google_error=missing_code")
-=======
->>>>>>> 7ee7e3073816b6842b2ed07626c8b324dd4aa4c8
     try:
         if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
             return oauth_redirect(frontend + "?google_error=invalid_state")
         stored = await GoogleOAuthState.find_one(GoogleOAuthState.state_hash == hash_state(state))
-        if not stored or stored.consumed_at or stored.expires_at <= now():
+        expires_at = as_utc(stored.expires_at) if stored else None
+        if not stored or stored.consumed_at or not expires_at or expires_at <= now():
             return oauth_redirect(frontend + "?google_error=invalid_state")
         stored.consumed_at = now()
         await stored.save()
@@ -287,8 +273,7 @@ async def properties(connection_id: str, session: str | None = Cookie(default=No
     try:
         result = await google_request(connection, "GET", "https://www.googleapis.com/webmasters/v3/sites")
     except Exception as exc:
-        import logging
-        logging.getLogger(__name__).exception("gsc_performance_failed project=%s view=%s", project_id, view)
+        logger.exception("Search Console property list failed for connection %s", connection_id)
         code, message = normalize_google_error(exc)
         raise HTTPException(code, message) from exc
     return {"items": [{"site_url": item.get("siteUrl"), "property_type": property_type(item.get("siteUrl", "")),
@@ -537,8 +522,9 @@ async def sitemap_submission_history(project_id: str, limit: int = Query(50, ge=
     user = await current_user(session)
     await require_association(str(user.id), project_id)
     query = SitemapSubmission.find(SitemapSubmission.user_id == str(user.id), SitemapSubmission.project_id == project_id)
+    total = await query.count()
     items = await query.sort("-created_at").limit(limit).to_list()
-    return {"items": [record_out(item) for item in items], "total": await query.count()}
+    return {"items": [record_out(item) for item in items], "total": total}
 
 
 @router.get("/projects/{project_id}/issues")
@@ -553,8 +539,9 @@ async def indexing_issues(project_id: str, refresh: bool = False, limit: int = Q
             raise HTTPException(502, "Indexing issue analysis could not be completed") from exc
     query = IndexingIssue.find(IndexingIssue.user_id == str(user.id), IndexingIssue.project_id == project_id,
                                IndexingIssue.status == "open")
+    total = await query.count()
     results = await query.sort("-last_checked_at").skip(offset).limit(limit).to_list()
-    return {"items": [record_out(item) for item in results], "total": await query.count(), "limit": limit, "offset": offset}
+    return {"items": [record_out(item) for item in results], "total": total, "limit": limit, "offset": offset}
 
 
 @router.post("/projects/{project_id}/recommendations/generate", status_code=201)
@@ -579,8 +566,9 @@ async def list_recommendations(project_id: str, limit: int = Query(50, ge=1, le=
     user = await current_user(session)
     await require_association(str(user.id), project_id)
     query = SEORecommendation.find(SEORecommendation.user_id == str(user.id), SEORecommendation.project_id == project_id)
+    total = await query.count()
     items = await query.sort("-created_at").limit(limit).to_list()
-    return {"items": [record_out(item) for item in items], "total": await query.count()}
+    return {"items": [record_out(item) for item in items], "total": total}
 
 
 @router.get("/projects/{project_id}/keyword-opportunities")

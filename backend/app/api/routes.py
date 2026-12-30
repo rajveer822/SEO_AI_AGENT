@@ -1,6 +1,7 @@
 import io
 import json
 import shutil
+import time
 import uuid
 import asyncio
 from datetime import datetime, timezone
@@ -11,12 +12,23 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from bson import ObjectId
 from app.agents.ai import AIUnavailable, ai_manager
+from app.agents.analysis import analyze_aeo, analyze_geo
+from app.agents.recommendations import attach_issue_solutions, generate_analysis_suggestions, suggestions_are_grounded
+from app.agents.website_keywords import generate_website_keywords
 from app.core.config import settings
 from app.models.documents import (AgentTask, AuditIssue, AuditReport, BuildResult, CodeSnapshot, CrawlRun,
                                   CrawledPage, FileChange, FixHistory, FixJob, FixSuggestion, GithubRepository,
-                                  KeywordResearch, Project, SandboxRun, SourceFile, SourceWorkspace)
+                                  GoogleSyncJob, IndexingIssue, KeywordResearch, MonitoringConfiguration, Project,
+                                  ProjectSearchConsole, SandboxRun, SearchPerformanceSnapshot, SEORecommendation,
+                                  SitemapRecord, SitemapSubmission, SourceFile, SourceWorkspace, URLInspection,
+                                  VerificationRun, WebsiteKeywordPlan)
 from app.services.source_code import root_path_for
-from app.schemas.api import AIConnectionPayload, KeywordRequest, ProjectCreate, ProjectUpdate, TaskOut
+from app.schemas.api import (AIConnectionPayload, GeminiConfigPayload, KeywordRequest, OllamaModelPayload,
+                            OllamaSelectPayload, ProjectCreate, ProjectUpdate, SiteAnalysisRequest, SourceProviderPayload,
+                            TaskOut, WebsiteKeywordPlanRequest)
+from app.services.site_analysis import run_aeo_analysis, run_geo_analysis
+from app.services.ai_runtime import encrypt_secret, save_runtime_settings
+from app.services.ollama_manager import OllamaUnavailable, ensure_selectable_model, list_models, ollama_status, pull_model, test_model
 from app.tasks.jobs import aeo_job, audit_job, crawl_job, geo_job, keyword_job, recommendations_job, report_job
 from app.tasks.source_jobs import docker_status_job
 from app.utils.urls import domain_from_url, normalize_url, validate_public_destination
@@ -59,7 +71,7 @@ async def create_task(project_id: str, task_type: str) -> AgentTask:
 
 async def enqueue_task(task: AgentTask, job: Any, args: list[Any]) -> None:
     try:
-        job.apply_async(args=args, task_id=task.task_id)
+        await asyncio.wait_for(asyncio.to_thread(job.apply_async, args=args, task_id=task.task_id), timeout=10)
     except Exception as exc:
         task.status, task.progress = "failed", 0
         task.message, task.error = "Task queue unavailable", "Redis or the Celery broker could not accept this task."
@@ -68,13 +80,26 @@ async def enqueue_task(task: AgentTask, job: Any, args: list[Any]) -> None:
         raise HTTPException(503, task.error) from exc
 
 
+_docker_status_cache: dict[str, Any] = {"expires": 0.0, "value": None}
+
+
+def _read_docker_status() -> Any:
+    return docker_status_job.apply_async().get(timeout=1.5, propagate=False)
+
+
 @router.get("/health")
 async def health():
+    now = time.monotonic()
+    cached = _docker_status_cache["value"]
+    if isinstance(cached, dict) and now < float(_docker_status_cache["expires"]):
+        return {"status": "ok", "database": "connected", "docker": cached}
     try:
-        result = await asyncio.to_thread(lambda: docker_status_job.apply_async().get(timeout=4, propagate=False))
+        result = await asyncio.wait_for(asyncio.to_thread(_read_docker_status), timeout=2)
         docker = result if isinstance(result, dict) else {"status": "worker_unavailable", "message": "Celery worker did not return Docker status."}
     except Exception:
-        docker = {"status": "worker_unavailable", "message": "Celery worker is unavailable; check Redis and worker health."}
+        docker = cached if isinstance(cached, dict) else {"status": "worker_unavailable", "message": "Celery worker is unavailable; check Redis and worker health."}
+    _docker_status_cache["value"] = docker
+    _docker_status_cache["expires"] = now + 15
     return {"status": "ok", "database": "connected", "docker": docker}
 
 
@@ -141,13 +166,15 @@ async def delete_project(project_id: str):
     project = await require_project(project_id)
     pid = str(project.id)
     source_workspaces = await SourceWorkspace.find(SourceWorkspace.project_id == pid).to_list()
-    for model in (SourceFile, FixSuggestion, FileChange, CodeSnapshot, SandboxRun, BuildResult, FixHistory):
+    for model in (SourceFile, FixSuggestion, FileChange, CodeSnapshot, SandboxRun, BuildResult, FixHistory, VerificationRun):
         await model.find(model.project_id == pid).delete()
     for model in (GithubRepository, SourceWorkspace, FixJob):
         await model.find(model.project_id == pid).delete()
     for workspace in source_workspaces:
         shutil.rmtree(root_path_for(workspace.workspace_key), ignore_errors=True)
-    for model in (CrawledPage, CrawlRun, AuditIssue, AuditReport, KeywordResearch, AgentTask):
+    for model in (CrawledPage, CrawlRun, AuditIssue, AuditReport, KeywordResearch, WebsiteKeywordPlan, AgentTask,
+                  ProjectSearchConsole, SearchPerformanceSnapshot, URLInspection, SitemapRecord,
+                  SitemapSubmission, IndexingIssue, SEORecommendation, MonitoringConfiguration, GoogleSyncJob):
         await model.find(model.project_id == pid).delete()
     await project.delete()
     return Response(status_code=204)
@@ -232,23 +259,80 @@ async def list_issues(project_id: str, severity: str | None = None, limit: int =
         if severity not in {"Critical", "High", "Medium", "Low", "Informational"}:
             raise HTTPException(422, "Invalid severity")
         query = AuditIssue.find(AuditIssue.project_id == project_id, AuditIssue.severity == severity)
+    total = await query.count()
     items = await query.sort("-created_at").skip(offset).limit(limit).to_list()
     return {"items": [serialize_doc(item) for item in items], "limit": limit, "offset": offset,
-            "total": await query.count()}
+            "total": total}
+
+
+async def _pages_for_report(project_id: str, report: AuditReport) -> list[CrawledPage]:
+    pages = await CrawledPage.find(CrawledPage.project_id == project_id, CrawledPage.crawl_id == report.crawl_id).to_list()
+    if pages:
+        return pages
+    return await CrawledPage.find(CrawledPage.project_id == project_id).sort("-crawled_at").limit(20).to_list()
+
+
+async def _ensure_ai_suggestions(project: Project, kind: str, stored: dict[str, Any], pages: list[CrawledPage],
+                                 report: AuditReport | None) -> dict[str, Any]:
+    if stored.get("ai_status") == "ok" and (stored.get("ai_suggestions") or stored.get("optimization_opportunities")):
+        if suggestions_are_grounded(stored, pages):
+            if not stored.get("ai_suggestions") and stored.get("optimization_opportunities"):
+                stored["ai_suggestions"] = stored.get("optimization_opportunities")
+            return attach_issue_solutions(stored)
+    if stored.get("ai_status") == "unavailable" and stored.get("ai_error"):
+        return attach_issue_solutions(stored)
+    stored.update(await generate_analysis_suggestions(kind, project, stored, pages))
+    attach_issue_solutions(stored)
+    if report is not None:
+        setattr(report, kind, {key: value for key, value in stored.items() if key not in {"available", "source"}})
+        report.updated_at = datetime.now(timezone.utc)
+        await report.save()
+    return stored
+
+
+async def _stored_or_recomputed(project_id: str, kind: str) -> dict[str, Any]:
+    project = await require_project(project_id)
+    report = await AuditReport.find(AuditReport.project_id == project_id, AuditReport.status == "completed").sort("-created_at").first_or_none()
+    if not report:
+        return {"available": False, "message": "Run an audit or start a live analysis for this website."}
+    stored = dict(getattr(report, kind) or {})
+    pages = await _pages_for_report(project_id, report)
+    if stored.get("score") is None:
+        if pages:
+            stored = analyze_aeo(pages) if kind == "aeo" else analyze_geo(pages, project.domain)
+    stored["available"] = True
+    stored.setdefault("source", "latest_audit")
+    return await _ensure_ai_suggestions(project, kind, stored, pages, report)
 
 
 @router.get("/projects/{project_id}/aeo")
 async def get_aeo(project_id: str):
     await require_project(project_id)
-    report = await AuditReport.find(AuditReport.project_id == project_id, AuditReport.status == "completed").sort("-created_at").first_or_none()
-    return report.aeo if report else {"available": False, "message": "Run an audit to analyze crawled pages."}
+    return await _stored_or_recomputed(project_id, "aeo")
 
 
 @router.get("/projects/{project_id}/geo")
 async def get_geo(project_id: str):
     await require_project(project_id)
-    report = await AuditReport.find(AuditReport.project_id == project_id, AuditReport.status == "completed").sort("-created_at").first_or_none()
-    return report.geo if report else {"available": False, "message": "Run an audit to analyze crawled pages."}
+    return await _stored_or_recomputed(project_id, "geo")
+
+
+@router.post("/projects/{project_id}/aeo")
+async def run_aeo(project_id: str, payload: SiteAnalysisRequest = SiteAnalysisRequest()):
+    project = await require_project(project_id)
+    try:
+        return await run_aeo_analysis(project, payload.url, payload.max_pages)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/projects/{project_id}/geo")
+async def run_geo(project_id: str, payload: SiteAnalysisRequest = SiteAnalysisRequest()):
+    project = await require_project(project_id)
+    try:
+        return await run_geo_analysis(project, payload.url, payload.max_pages)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.post("/projects/{project_id}/keywords", status_code=202)
@@ -264,16 +348,65 @@ async def create_keywords(project_id: str, payload: KeywordRequest):
 async def list_keywords(project_id: str, limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0)):
     await require_project(project_id)
     query = KeywordResearch.find(KeywordResearch.project_id == project_id)
+    total = await query.count()
     items = await query.sort("-created_at").skip(offset).limit(limit).to_list()
-    return {"items": [serialize_doc(item) for item in items], "total": await query.count(), "limit": limit, "offset": offset}
+    return {"items": [serialize_doc(item) for item in items], "total": total, "limit": limit, "offset": offset}
+
+
+async def _keyword_plan_context(project: Project, country: str):
+    pages = await CrawledPage.find(CrawledPage.project_id == str(project.id)).sort("-crawled_at").limit(20).to_list()
+    research = await KeywordResearch.find(KeywordResearch.project_id == str(project.id)).sort("-created_at").limit(3).to_list()
+    snapshot = await SearchPerformanceSnapshot.find(SearchPerformanceSnapshot.project_id == str(project.id)).sort("-synced_at").first_or_none()
+    return pages, research, snapshot, country.strip()
+
+
+@router.get("/projects/{project_id}/keyword-plan")
+async def get_keyword_plan(project_id: str, target_country: str = Query("", max_length=80)):
+    project = await require_project(project_id)
+    country = target_country.strip()
+    plan = await WebsiteKeywordPlan.find_one(WebsiteKeywordPlan.project_id == str(project.id),
+                                             WebsiteKeywordPlan.target_country == country)
+    if not plan:
+        return {"available": False, "project_id": str(project.id), "target_country": country,
+                "message": "Select a website to generate AI keyword suggestions."}
+    return {"available": True, "project_id": plan.project_id, "target_country": plan.target_country,
+            "updated_at": plan.updated_at, "cached": True, **plan.payload}
+
+
+@router.post("/projects/{project_id}/keyword-plan")
+async def create_keyword_plan(project_id: str, payload: WebsiteKeywordPlanRequest = WebsiteKeywordPlanRequest()):
+    project = await require_project(project_id)
+    country = payload.target_country.strip()
+    existing = await WebsiteKeywordPlan.find_one(WebsiteKeywordPlan.project_id == str(project.id),
+                                                 WebsiteKeywordPlan.target_country == country)
+    if existing and not payload.refresh:
+        return {"available": True, "project_id": existing.project_id, "target_country": existing.target_country,
+                "updated_at": existing.updated_at, "cached": True, **existing.payload}
+    pages, research, snapshot, country = await _keyword_plan_context(project, country)
+    result = await generate_website_keywords(project, country, pages, research, snapshot)
+    if not result.get("ok"):
+        return {"available": False, "project_id": str(project.id), "target_country": country, "cached": False, **result}
+    if existing:
+        existing.payload = result
+        existing.provider = str(result.get("provider") or "")
+        existing.updated_at = datetime.now(timezone.utc)
+        await existing.save()
+        plan = existing
+    else:
+        plan = WebsiteKeywordPlan(project_id=str(project.id), target_country=country, payload=result,
+                                  provider=str(result.get("provider") or ""))
+        await plan.insert()
+    return {"available": True, "project_id": plan.project_id, "target_country": plan.target_country,
+            "updated_at": plan.updated_at, "cached": False, **plan.payload}
 
 
 @router.get("/projects/{project_id}/reports")
 async def list_reports(project_id: str, limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0)):
     await require_project(project_id)
     query = AuditReport.find(AuditReport.project_id == project_id)
+    total = await query.count()
     items = await query.sort("-created_at").skip(offset).limit(limit).to_list()
-    return {"items": [serialize_doc(item) for item in items], "total": await query.count(), "limit": limit, "offset": offset}
+    return {"items": [serialize_doc(item) for item in items], "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/reports/{report_id}")
@@ -337,6 +470,7 @@ async def download_report(report_id: str, format: str = Query("json", pattern="^
 
 @router.get("/ai/status")
 async def ai_status():
+    await ai_manager.refresh_runtime()
     return ai_manager.public_status()
 
 
@@ -354,6 +488,88 @@ async def ai_test_connection():
         result = await ai_manager.generate("Return JSON with status='ok' and a short message.", "Confirm that the configured provider connection succeeded.", AIConnectionPayload)
         return {"ok": True, "provider": result.provider, "model": result.model, "content": result.content}
     except AIUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@router.put("/ai/gemini")
+async def update_gemini_config(payload: GeminiConfigPayload):
+    updates: dict[str, Any] = {}
+    if payload.model:
+        updates["gemini_model"] = payload.model.strip()
+    if payload.api_key is not None:
+        key = payload.api_key.strip()
+        if key:
+            updates["gemini_api_key_encrypted"] = encrypt_secret(key)
+        else:
+            updates["gemini_api_key_encrypted"] = ""
+            settings.gemini_api_key = ""
+    if not updates:
+        raise HTTPException(422, "Provide a Gemini model or API key to update")
+    await save_runtime_settings(updates)
+    status = ai_manager.public_status()
+    return {"ok": True, "gemini": status["gemini"]}
+
+
+@router.get("/ai/ollama/status")
+async def get_ollama_status():
+    await ai_manager.refresh_runtime()
+    return await ollama_status()
+
+
+@router.get("/ai/ollama/models")
+async def get_ollama_models():
+    await ai_manager.refresh_runtime()
+    return await list_models()
+
+
+@router.post("/ai/ollama/pull")
+async def pull_ollama_model(payload: OllamaModelPayload):
+    try:
+        return await pull_model(payload.model)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OllamaUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@router.put("/ai/ollama")
+async def select_ollama_model(payload: OllamaSelectPayload):
+    try:
+        selected = await ensure_selectable_model(payload.model)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OllamaUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    updates: dict[str, Any] = {"ollama_model": selected, "ollama_enabled": payload.enabled}
+    if payload.base_url:
+        updates["ollama_base_url"] = payload.base_url.strip()
+    await save_runtime_settings(updates)
+    return {"ok": True, "ollama": ai_manager.public_status()["ollama"], "status": await ollama_status()}
+
+
+@router.put("/ai/source-provider")
+async def set_source_provider(payload: SourceProviderPayload):
+    await ai_manager.refresh_runtime()
+    if payload.provider == "external":
+        await save_runtime_settings({"ollama_enabled": False})
+        return {"ok": True, "source_provider": "external", "ollama": ai_manager.public_status()["ollama"]}
+    try:
+        selected = await ensure_selectable_model(settings.ollama_model)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OllamaUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    await save_runtime_settings({"ollama_model": selected, "ollama_enabled": True})
+    return {"ok": True, "source_provider": "local", "ollama": ai_manager.public_status()["ollama"]}
+
+
+@router.post("/ai/ollama/test")
+async def test_ollama_model(payload: OllamaModelPayload | None = None):
+    try:
+        return await test_model(payload.model if payload else None)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OllamaUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
 
 

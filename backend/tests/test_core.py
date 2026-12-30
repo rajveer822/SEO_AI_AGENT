@@ -57,14 +57,25 @@ def test_duplicate_metadata_and_broken_internal_link_rules():
     assert all(finding["evidence"] for finding in findings)
 
 
+def test_ai_crawler_access_detects_sitewide_blocks():
+    from app.agents.analysis import analyze_ai_crawler_access
+    result = analyze_ai_crawler_access("User-agent: GPTBot\nDisallow: /\n\nUser-agent: *\nDisallow: /private\n")
+    assert "gptbot" in result["blocked_agents"]
+    assert result["ai_crawler_access"] == "restricted"
+
+
 def test_aeo_geo_use_page_signals():
     sample = page(freshness_signals=["HTTP Last-Modified: yesterday"], json_ld=[{"@context": "https://schema.org", "@type": "Organization", "name": "Example"}])
     aeo = analyze_aeo([sample])
     geo = analyze_geo([sample], "example.com")
     assert aeo["question_headings"] == ["What is Example Company?", "How it works"]
     assert aeo["structured_data_pages"] == 1
+    assert isinstance(aeo["score"], int) and 0 <= aeo["score"] <= 100
+    assert aeo["score_methodology"]
     assert geo["entity_structured_data"][0]["type"] == "Organization"
     assert geo["freshness_signal_pages"] == [sample.url]
+    assert isinstance(geo["score"], int) and 0 <= geo["score"] <= 100
+    assert "not a ranking" in geo["score_methodology"].lower()
 
 
 def test_ai_json_parsing_and_secret_redaction():
@@ -94,7 +105,7 @@ async def test_ollama_provider_sends_json_request(monkeypatch):
 
     class FakeResponse:
         def raise_for_status(self): return None
-        def json(self): return {"response": "{\"ready\":true}"}
+        def json(self): return {"message": {"content": "{\"ready\":true}"}}
 
     class FakeClient:
         def __init__(self, **kwargs): pass
@@ -107,31 +118,76 @@ async def test_ollama_provider_sends_json_request(monkeypatch):
     monkeypatch.setattr(module.httpx, "AsyncClient", FakeClient)
     result = await module.OllamaProvider().generate_json("system", "prompt")
     assert result == {"ready": True}
-    assert received["url"] == "http://ollama.test:11434/api/generate"
+    assert received["url"] == "http://ollama.test:11434/api/chat"
     assert received["payload"]["model"] == "qwen-test"
     assert received["payload"]["format"] == "json"
+    assert received["payload"]["think"] is False
 
 
 @pytest.mark.asyncio
-async def test_provider_fallback_records_ollama(monkeypatch):
+async def test_global_provider_does_not_fall_back_to_ollama(monkeypatch):
     import app.agents.ai as module
 
-    class BrokenGroq:
-        name, model = "groq", "groq-test"
+    class BrokenGemini:
+        name, model = "gemini", "gemini-test"
         async def generate_json(self, system, prompt): raise AIUnavailable("quota")
 
     class WorkingOllama:
         name, model = "ollama", "local-test"
         async def generate_json(self, system, prompt): return {"result": "grounded"}
 
-    monkeypatch.setattr(module, "GroqProvider", BrokenGroq)
+    monkeypatch.setattr(module, "GeminiProvider", BrokenGemini)
     monkeypatch.setattr(module, "OllamaProvider", WorkingOllama)
     manager = AIProviderManager()
-    manager.configuration.provider = "groq"
+    manager.configuration.provider = "gemini"
     manager.configuration.ollama_enabled = True
-    result = await manager.generate("system", "prompt")
+    with pytest.raises(AIUnavailable):
+        await manager.generate("system", "prompt")
+
+
+@pytest.mark.asyncio
+async def test_source_generation_uses_ollama_when_enabled(monkeypatch):
+    import app.agents.ai as module
+    from app.core.config import settings
+
+    class WorkingOllama:
+        name, model = "ollama", "local-test"
+        async def generate_json(self, system, prompt): return {"result": "local-fix"}
+
+    async def keep_runtime(self):
+        return None
+
+    monkeypatch.setattr(module, "OllamaProvider", WorkingOllama)
+    monkeypatch.setattr(module.AIProviderManager, "refresh_runtime", keep_runtime)
+    monkeypatch.setattr(settings, "ollama_enabled", True)
+    manager = AIProviderManager()
+    result = await manager.generate_for_source("system", "prompt")
     assert result.provider == "ollama"
-    assert result.content == {"result": "grounded"}
+    assert result.content == {"result": "local-fix"}
+
+
+@pytest.mark.asyncio
+async def test_source_generation_uses_external_provider_when_local_is_disabled(monkeypatch):
+    import app.agents.ai as module
+    from app.core.config import settings
+
+    class WorkingGemini:
+        name, model = "gemini", "external-test"
+        def __init__(self, timeout_seconds=None): pass
+        async def generate_json(self, system, prompt): return {"result": "external-fix"}
+
+    async def keep_runtime(self):
+        return None
+
+    monkeypatch.setattr(module, "GeminiProvider", WorkingGemini)
+    monkeypatch.setattr(module.AIProviderManager, "refresh_runtime", keep_runtime)
+    monkeypatch.setattr(settings, "ollama_enabled", False)
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
+    manager = AIProviderManager()
+    manager.configuration.provider = "gemini"
+    result = await manager.generate_for_source("system", "prompt")
+    assert result.provider == "gemini"
+    assert result.content == {"result": "external-fix"}
 
 
 @pytest.mark.asyncio

@@ -134,64 +134,43 @@ async def sync_performance(user_id: str, project: Project, connection: GoogleCon
         "metadata": {"incomplete": False, "limited_rows": True,
                      "note": "Search Console may omit anonymized and lower-ranked rows. Results contain the rows Google returned."},
     }
-<<<<<<< HEAD
     synced_at = datetime.now(timezone.utc)
-    snapshot_filter = {"user_id": user_id, "project_id": str(project.id),
-                       "start_date": start.isoformat(), "end_date": end.isoformat()}
+    snapshot_filter = {
+        "user_id": user_id,
+        "project_id": str(project.id),
+        "site_url": association.site_url,
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+    }
     snapshot_values = {
-        "connection_id": str(connection.id), "site_url": association.site_url,
-        "requested_start_date": start.isoformat(), "requested_end_date": end.isoformat(),
+        "connection_id": str(connection.id),
+        "requested_start_date": start.isoformat(),
+        "requested_end_date": end.isoformat(),
         "actual_start_date": min(actual_dates) if actual_dates else None,
         "actual_end_date": max(actual_dates) if actual_dates else None,
-        "synced_at": synced_at, "data": data,
+        "synced_at": synced_at,
+        "data": data,
     }
-    # The compound unique index is the identity. Atomic upsert avoids the
+    # Unique index identity includes site_url. Atomic upsert avoids the
     # find-then-insert race when API and Celery syncs overlap.
     collection = SearchPerformanceSnapshot.get_pymongo_collection()
-    await collection.update_one(snapshot_filter, {"$set": snapshot_values,
-                                                   "$setOnInsert": {"user_id": user_id,
-                                                                     "project_id": str(project.id),
-                                                                     "start_date": start.isoformat(),
-                                                                     "end_date": end.isoformat()}}, upsert=True)
-    snapshot = await SearchPerformanceSnapshot.find_one(*[
-        getattr(SearchPerformanceSnapshot, key) == value for key, value in snapshot_filter.items()
-    ])
+    try:
+        await collection.update_one(
+            snapshot_filter,
+            {"$set": snapshot_values, "$setOnInsert": snapshot_filter},
+            upsert=True,
+        )
+    except DuplicateKeyError:
+        await collection.update_one(snapshot_filter, {"$set": snapshot_values})
+    snapshot = await SearchPerformanceSnapshot.find_one(
+        SearchPerformanceSnapshot.user_id == user_id,
+        SearchPerformanceSnapshot.project_id == str(project.id),
+        SearchPerformanceSnapshot.site_url == association.site_url,
+        SearchPerformanceSnapshot.start_date == start.isoformat(),
+        SearchPerformanceSnapshot.end_date == end.isoformat(),
+    )
     if not snapshot:
         raise RuntimeError("Performance snapshot upsert completed without a readable snapshot")
-=======
-    snapshot = cached or SearchPerformanceSnapshot(
-        user_id=user_id, project_id=str(project.id), connection_id=str(connection.id),
-        site_url=association.site_url, start_date=start.isoformat(), end_date=end.isoformat(),
-        requested_start_date=start.isoformat(), requested_end_date=end.isoformat(),
-    )
-    snapshot.data = data
-    snapshot.actual_start_date = min(actual_dates) if actual_dates else None
-    snapshot.actual_end_date = max(actual_dates) if actual_dates else None
-    snapshot.synced_at = datetime.now(timezone.utc)
-    snapshot.connection_id = str(connection.id)
-    snapshot.site_url = association.site_url
-    if cached:
-        await snapshot.save()
-    else:
-        try:
-            await snapshot.insert()
-        except DuplicateKeyError:
-            # The page can request the same date range concurrently (summary,
-            # trend and table views). Another request may win the unique
-            # snapshot insert between our initial lookup and this insert.
-            # Reuse that canonical snapshot instead of turning a harmless race
-            # into a 502 response.
-            existing = await SearchPerformanceSnapshot.find_one(
-                SearchPerformanceSnapshot.user_id == user_id,
-                SearchPerformanceSnapshot.project_id == str(project.id),
-                SearchPerformanceSnapshot.site_url == association.site_url,
-                SearchPerformanceSnapshot.start_date == start.isoformat(),
-                SearchPerformanceSnapshot.end_date == end.isoformat(),
-            )
-            if not existing:
-                raise
-            snapshot = existing
->>>>>>> 7ee7e3073816b6842b2ed07626c8b324dd4aa4c8
     association.last_successful_sync = datetime.now(timezone.utc)
     association.updated_at = association.last_successful_sync
     await association.save()

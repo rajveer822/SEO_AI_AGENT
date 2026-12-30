@@ -13,8 +13,9 @@ export function useSelectedProject() {
     api<PageResult<Project>>("/projects?limit=100").then((result) => {
       if (!active) return;
       setProjects(result.items);
+      const queryProject = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("project") : null;
       const stored = typeof window !== "undefined" ? localStorage.getItem("selectedProjectId") : null;
-      const selected = result.items.find((item) => item.id === stored) || result.items[0];
+      const selected = result.items.find((item) => item.id === queryProject) || result.items.find((item) => item.id === stored) || result.items[0];
       if (selected) { setProjectId(selected.id); localStorage.setItem("selectedProjectId", selected.id); }
     }).catch((reason: Error) => active && setError(reason.message)).finally(() => active && setLoading(false));
     return () => { active = false; };

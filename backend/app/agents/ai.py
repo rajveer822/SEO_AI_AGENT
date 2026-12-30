@@ -13,7 +13,7 @@ class AIUnavailable(RuntimeError):
 
 
 class AIConfiguration(BaseModel):
-    provider: str = "groq"
+    provider: str = "gemini"
     gemini_model: str
     groq_model: str
     groq_base_url: str
@@ -62,8 +62,9 @@ def parse_json_object(raw: str) -> dict[str, Any]:
 class GeminiProvider:
     name = "gemini"
 
-    def __init__(self):
+    def __init__(self, timeout_seconds: int | None = None):
         self.model = settings.gemini_model
+        self.timeout_seconds = timeout_seconds or settings.ai_timeout
 
     async def generate_json(self, system: str, prompt: str) -> dict[str, Any]:
         if not settings.gemini_api_key:
@@ -71,7 +72,7 @@ class GeminiProvider:
         try:
             from google import genai
             from google.genai import types
-            client = genai.Client(api_key=settings.gemini_api_key, http_options=types.HttpOptions(timeout=settings.ai_timeout * 1000))
+            client = genai.Client(api_key=settings.gemini_api_key, http_options=types.HttpOptions(timeout=self.timeout_seconds * 1000))
             response = await asyncio.to_thread(
                 client.models.generate_content,
                 model=self.model,
@@ -150,13 +151,23 @@ class OllamaProvider:
         if not settings.ollama_enabled:
             raise AIUnavailable("Ollama fallback is disabled")
         try:
-            async with httpx.AsyncClient(timeout=settings.ai_timeout, trust_env=False) as client:
-                response = await client.post(f"{settings.ollama_base_url.rstrip('/')}/api/generate", json={
-                    "model": self.model, "system": system, "prompt": redact_sensitive(prompt), "stream": False,
-                    "format": "json", "options": {"temperature": 0.2},
+            async with httpx.AsyncClient(timeout=max(settings.ai_timeout, 180), trust_env=False) as client:
+                from app.services.ollama_manager import ollama_base_url
+                response = await client.post(f"{ollama_base_url()}/api/chat", json={
+                    "model": settings.ollama_model,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": redact_sensitive(prompt)},
+                    ],
+                    "stream": False,
+                    "think": False,
+                    "format": "json",
+                    "options": {"temperature": 0.2},
                 })
                 response.raise_for_status()
-                raw = response.json().get("response", "")
+                payload = response.json()
+                message = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+                raw = str(message.get("content") or payload.get("response") or "")
                 if not raw:
                     raise AIUnavailable("Ollama returned an empty response")
                 return parse_json_object(raw)
@@ -174,25 +185,39 @@ class AIProviderManager:
             ollama_base_url=settings.ollama_base_url, ollama_model=settings.ollama_model,
             timeout_seconds=settings.ai_timeout, max_retries=max(0, settings.ai_max_retries))
 
-    async def generate(self, system: str, prompt: str, schema: type[BaseModel] | None = None) -> AIResponseSchema:
+    async def refresh_runtime(self) -> None:
+        from app.services.ai_runtime import apply_runtime_settings, load_runtime_settings
+        apply_runtime_settings(await load_runtime_settings())
+        self.configuration.provider = settings.llm_provider
+        self.configuration.gemini_model = settings.gemini_model
+        self.configuration.ollama_enabled = settings.ollama_enabled
+        self.configuration.ollama_base_url = settings.ollama_base_url
+        self.configuration.ollama_model = settings.ollama_model
+
+    async def generate(self, system: str, prompt: str, schema: type[BaseModel] | None = None, timeout_seconds: int | None = None) -> AIResponseSchema:
+        await self.refresh_runtime()
+        timeout = timeout_seconds or self.configuration.timeout_seconds
         if self.configuration.provider == "ollama":
             primary: AIProvider = OllamaProvider()
         elif self.configuration.provider == "groq":
             primary = GroqProvider()
         else:
-            primary = GeminiProvider()
+            primary = GeminiProvider(timeout)
         providers: list[AIProvider] = [primary]
-        if primary.name in {"gemini", "groq"} and self.configuration.ollama_enabled:
-            providers.append(OllamaProvider())
+        # Global analysis stays on the configured cloud provider. Ollama is reserved
+        # for source-workspace coding unless it is explicitly the primary provider.
+        if primary.name == "ollama":
+            providers = [OllamaProvider()]
         errors: list[str] = []
         for provider in providers:
             for attempt in range(self.configuration.max_retries + 1):
                 try:
-                    content = await asyncio.wait_for(provider.generate_json(system, prompt), timeout=self.configuration.timeout_seconds)
+                    content = await asyncio.wait_for(provider.generate_json(system, prompt), timeout=timeout)
                     if schema is not None:
                         parsed = schema.model_validate(content)
                         content = parsed.model_dump(mode="json")
-                    return AIResponseSchema(content=content, provider=provider.name, model=provider.model,
+                    used_model = settings.ollama_model if provider.name == "ollama" else provider.model
+                    return AIResponseSchema(content=content, provider=provider.name, model=used_model,
                                             generated_at=datetime.now(timezone.utc), keyword_metrics_verified=False)
                 except (AIUnavailable, ValidationError, ValueError, asyncio.TimeoutError) as exc:
                     reason = "structured response failed validation" if isinstance(exc, ValidationError) else str(exc)[:160]
@@ -210,6 +235,29 @@ class AIProviderManager:
                 "ollama": {"enabled": settings.ollama_enabled, "endpoint_configured": bool(settings.ollama_base_url),
                            "model": settings.ollama_model},
                 "timeout_seconds": settings.ai_timeout, "max_retries": settings.ai_max_retries}
+
+
+    async def generate_for_source(self, system: str, prompt: str, schema: type[BaseModel] | None = None) -> AIResponseSchema:
+        await self.refresh_runtime()
+        if not settings.ollama_enabled:
+            return await self.generate(system, prompt, schema, timeout_seconds=max(self.configuration.timeout_seconds, 180))
+        errors: list[str] = []
+        provider = OllamaProvider()
+        timeout_seconds = max(self.configuration.timeout_seconds, 180)
+        for attempt in range(self.configuration.max_retries + 1):
+            try:
+                content = await asyncio.wait_for(provider.generate_json(system, prompt), timeout=timeout_seconds)
+                if schema is not None:
+                    parsed = schema.model_validate(content)
+                    content = parsed.model_dump(mode="json")
+                return AIResponseSchema(content=content, provider=provider.name, model=settings.ollama_model,
+                                        generated_at=datetime.now(timezone.utc), keyword_metrics_verified=False)
+            except (AIUnavailable, ValidationError, ValueError, asyncio.TimeoutError) as exc:
+                reason = "structured response failed validation" if isinstance(exc, ValidationError) else str(exc)[:160]
+                errors.append(f"{provider.name}: {reason}")
+                if isinstance(exc, (ValidationError, ValueError)) or attempt >= self.configuration.max_retries:
+                    break
+        raise AIUnavailable("The local coding model did not produce a valid response. " + "; ".join(errors))
 
 
 ai_manager = AIProviderManager()

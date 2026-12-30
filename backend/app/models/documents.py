@@ -329,6 +329,19 @@ class KeywordResearch(Document):
         indexes = ["created_at"]
 
 
+class WebsiteKeywordPlan(Document):
+    project_id: Indexed(str)
+    target_country: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+    provider: str = ""
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+    class Settings:
+        name = "website_keyword_plans"
+        indexes = [IndexModel([("project_id", 1), ("target_country", 1)], unique=True), "updated_at"]
+
+
 class AgentTask(Document):
     task_id: Indexed(str, unique=True)
     project_id: Indexed(str)
@@ -426,6 +439,7 @@ class FixJob(Document):
     issue_ids: list[str] = Field(default_factory=list)
     modified_files: list[str] = Field(default_factory=list)
     test_results: list[dict[str, Any]] = Field(default_factory=list)
+    apply_report: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
@@ -520,6 +534,27 @@ class CodeSnapshot(Document):
     class Settings:
         name = "code_snapshots"
         indexes = ["workspace_id", "job_id"]
+
+
+class VerificationRun(Document):
+    workspace_id: Indexed(str)
+    project_id: Indexed(str)
+    job_id: str | None = None
+    task_id: str | None = None
+    status: Literal["queued", "running", "passed", "failed"] = "queued"
+    result: Literal["pending", "pass", "fail"] = "pending"
+    checks: list[dict[str, Any]] = Field(default_factory=list)
+    progress: int = 0
+    current_check: str = ""
+    fingerprint: str = ""
+    error: str | None = None
+    duration_seconds: float | None = None
+    created_at: datetime = Field(default_factory=utcnow)
+    completed_at: datetime | None = None
+
+    class Settings:
+        name = "verification_runs"
+        indexes = ["workspace_id", "project_id", "created_at"]
 
 
 class FixHistory(Document):

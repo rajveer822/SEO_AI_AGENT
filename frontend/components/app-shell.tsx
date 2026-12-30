@@ -1,22 +1,24 @@
 "use client";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { ArrowUpRight, Bot, Boxes, ChevronDown, CircleHelp, Code2, FileBarChart2, Gauge, Globe2, Lightbulb, ListChecks, Menu, PanelLeftClose, SearchCheck, Settings2, Sparkles, Target, X } from "lucide-react";
+import { ArrowUpRight, Bot, Boxes, ChevronDown, CircleHelp, Code2, Cpu, FileBarChart2, Gauge, GitBranch, Globe2, Lightbulb, ListChecks, Menu, PanelLeftClose, SearchCheck, Settings2, ShieldCheck, Sparkles, Target, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "@/services/api";
 
 const primary = [
   { label: "Overview", href: "/", icon: Gauge },
   { label: "Projects", href: "/projects", icon: Boxes },
-  { label: "Source code fixes", href: "/source", icon: Code2 },
-  { label: "SEO issues", href: "/issues", icon: ListChecks },
+  { label: "Source workspace", href: "/source", icon: Code2 },
+  { label: "SEO analysis", href: "/issues", icon: ListChecks },
   { label: "AEO analysis", href: "/aeo", icon: Lightbulb },
   { label: "GEO analysis", href: "/geo", icon: Globe2 },
   { label: "Keyword research", href: "/keywords", icon: Target },
   { label: "Google Search Console", href: "/search-console", icon: SearchCheck },
+  { label: "Final verification", href: "/verification", icon: ShieldCheck },
+  { label: "Git integration", href: "/git", icon: GitBranch },
   { label: "Audit reports", href: "/reports", icon: FileBarChart2 },
 ];
-const secondary = [{ label: "AI providers", href: "/settings/ai", icon: Bot }, { label: "General settings", href: "/settings/general", icon: Settings2 }];
+const secondary = [{ label: "AI providers", href: "/settings/ai", icon: Bot }, { label: "Local models", href: "/settings/models", icon: Cpu }, { label: "General settings", href: "/settings/general", icon: Settings2 }];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const path = usePathname();

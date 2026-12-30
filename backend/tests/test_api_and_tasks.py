@@ -24,6 +24,14 @@ async def test_health_and_swagger_endpoints(monkeypatch):
         assert path in schema.json()["paths"]
     assert "/api/source/{workspace_id}/summary" in schema.json()["paths"]
     assert "/api/source/{workspace_id}/report.pdf" in schema.json()["paths"]
+    assert "/api/source/{workspace_id}/verify" in schema.json()["paths"]
+    assert "/api/github/repositories/{repository_id}/commit" in schema.json()["paths"]
+    assert "/api/ai/gemini" in schema.json()["paths"]
+    assert "/api/ai/ollama/models" in schema.json()["paths"]
+    assert "/api/projects/{project_id}/aeo" in schema.json()["paths"]
+    assert "/api/projects/{project_id}/geo" in schema.json()["paths"]
+    assert "/api/projects/{project_id}/keyword-plan" in schema.json()["paths"]
+    assert "/api/fixes/{job_id}/apply-all" in schema.json()["paths"]
     assert "/api/internal/sandbox/{run_id}/execute" not in schema.json()["paths"]
 
 

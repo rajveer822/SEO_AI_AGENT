@@ -7,7 +7,7 @@ import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from xml.sax.saxutils import escape
 
 from bson import ObjectId
@@ -24,11 +24,12 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 
 from app.core.config import settings
 from app.models.documents import (AgentTask, CodeSnapshot, FileChange, FixHistory, FixJob,
-                                  FixSuggestion, GithubRepository, Project, SandboxRun, SourceFile, SourceWorkspace)
-from app.services import source_code
+                                  FixSuggestion, GithubRepository, Project, SandboxRun, SourceFile, SourceWorkspace,
+                                  VerificationRun)
+from app.services import native_verification, source_code
 from app.tasks.source_jobs import (analyze_source_job, apply_source_fixes_job, clone_source_job,
                                    dispatch_sandbox_job, export_source_job, extract_source_job,
-                                   generate_source_fixes_job)
+                                   generate_source_fixes_job, verify_source_job)
 from app.utils.urls import validate_public_destination
 
 router = APIRouter(prefix="/api")
@@ -64,6 +65,30 @@ class RejectPayload(BaseModel):
 
 class RollbackPayload(BaseModel):
     suggestion_ids: list[str] = Field(default_factory=list, max_length=100)
+
+
+class ApplyAllPayload(BaseModel):
+    confirm: bool = False
+    approve_risky: bool = False
+
+
+class VerifyPayload(BaseModel):
+    run_docker: bool = False
+
+
+class GitCommitPayload(BaseModel):
+    message: str = Field(min_length=8, max_length=180)
+    create_branch: bool = True
+    branch_name: str | None = Field(default=None, max_length=180)
+    push: bool = False
+    confirm: bool = False
+
+
+class GitPushPayload(BaseModel):
+    mode: Literal["existing", "new"]
+    branch_name: str = Field(min_length=1, max_length=255)
+    message: str = Field(default="Apply reviewed SEO source fixes", min_length=8, max_length=180)
+    confirm: bool = False
 
 
 def now() -> datetime:
@@ -105,7 +130,7 @@ async def create_task(project_id: str, task_type: str) -> AgentTask:
 
 async def enqueue_source_task(task: AgentTask, job: Any, args: list[Any]) -> None:
     try:
-        job.apply_async(args=args, task_id=task.task_id)
+        await asyncio.wait_for(asyncio.to_thread(job.apply_async, args=args, task_id=task.task_id), timeout=10)
     except Exception as exc:
         task.status, task.progress = "failed", 0
         task.message, task.error = "Task queue unavailable", "Redis or the Celery broker could not accept this task."
@@ -126,6 +151,7 @@ def workspace_out(item: SourceWorkspace) -> dict[str, Any]:
     return {"id": str(item.id), "project_id": item.project_id, "source_type": item.source_type,
             "status": item.status, "original_name": item.original_name, "repository_url": item.repository_url,
             "repository_id": item.repository_id, "base_branch": item.base_branch, "local_branch": item.local_branch,
+            "current_branch": (source_code.checked_out_branch(Path(item.root_path)) or item.local_branch) if item.source_type == "github" else item.local_branch,
             "project_type": item.project_type, "framework": item.framework, "language": item.language,
             "file_count": item.file_count, "task_id": item.task_id, "analysis": item.analysis,
             "export_info": item.export_info, "export_status": "ready" if export_ready else item.export_info.get("status", "not_started"),
@@ -233,18 +259,17 @@ def build_fix_summary(workspace: SourceWorkspace, project_name: str, job: FixJob
         final_status = "in_progress"
 
     warnings = []
-    if job and job.error:
-        warnings.append(job.error)
+    job_error = job.error if job and job.error and job.error != "One or more sandbox checks failed" else None
+    if job_error:
+        warnings.append(job_error)
     if skipped:
         warnings.append(f"{skipped} suggested fix(es) were rejected and skipped.")
     if unresolved:
         warnings.append(f"{unresolved} detected issue(s) remain unresolved or could not be verified against source checks.")
     if verification.get("status") == "failed":
-        warnings.append(verification.get("error") or "Final sandbox verification failed.")
-    elif verification.get("status") == "partial":
-        warnings.append("Some sandbox checks were not run; inspect command results before treating verification as complete.")
-    elif verification.get("status") == "not_run":
-        warnings.append("The sandbox reported no supported command to execute.")
+        warnings.append(verification.get("error") or "Final verification failed.")
+    elif verification.get("status") in {"partial", "not_run"}:
+        warnings.append("Final verification has not passed on the current files.")
     if analysis.get("summary", {}).get("unsupported"):
         warnings.append("Project type is unsupported by the automated source checks.")
 
@@ -256,7 +281,7 @@ def build_fix_summary(workspace: SourceWorkspace, project_name: str, job: FixJob
         "analysis": {"status": "completed" if analysis.get("analyzed_at") else "not_started",
                      "completed_at": analysis.get("analyzed_at"), "files_inspected": analysis.get("summary", {}).get("files_inspected", 0)},
         "job": {"job_id": job.job_id if job else None, "status": job_status,
-                "error": redact_sensitive(job.error) if job and job.error else None,
+                "error": redact_sensitive(job_error) if job_error else None,
                 "provider": job.provider if job else "", "model": job.model if job else "",
                 "created_at": job.created_at if job else None, "updated_at": job.updated_at if job else None,
                 "test_results": job.test_results if job else []},
@@ -422,9 +447,10 @@ async def list_source_workspaces(project_id: str, limit: int = Query(20, ge=1, l
 async def get_workspace_files(workspace_id: str, limit: int = Query(500, ge=1, le=2000), offset: int = Query(0, ge=0)):
     workspace = await require_workspace(workspace_id)
     query = SourceFile.find(SourceFile.workspace_id == str(workspace.id))
+    total = await query.count()
     items = await query.sort("path").skip(offset).limit(limit).to_list()
     return {"items": [{"id": str(item.id), "path": item.path, "size": item.size, "sha256": item.sha256,
-                       "language": item.language} for item in items], "total": await query.count()}
+                       "language": item.language} for item in items], "total": total}
 
 
 @router.post("/github/repositories/validate")
@@ -497,13 +523,14 @@ async def create_local_branch(repository_id: str, payload: BranchPayload = Branc
     try:
         branch = source_code.validate_branch_name(branch)
         status = await asyncio.to_thread(lambda: __import__("subprocess").run(
-            ["git", "-C", workspace.root_path, "status", "--porcelain"], capture_output=True, text=True, timeout=10, check=False))
+            ["git", "-C", workspace.root_path, "status", "--porcelain"], capture_output=True, text=True, timeout=10, check=False,
+            env=source_code._git_env()))
         if status.returncode or status.stdout.strip():
             raise ValueError("Local branch changes are present; refusing to switch branches")
         if branch != workspace.local_branch:
             switched = await asyncio.to_thread(lambda: __import__("subprocess").run(
                 ["git", "-C", workspace.root_path, "switch", "--create", branch, workspace.base_branch],
-                capture_output=True, text=True, timeout=10, check=False))
+                capture_output=True, text=True, timeout=10, check=False, env=source_code._git_env()))
             if switched.returncode:
                 raise ValueError("Could not create the requested local branch")
             workspace.local_branch = repository.local_branch = branch
@@ -518,7 +545,8 @@ async def create_local_branch(repository_id: str, payload: BranchPayload = Branc
 @router.post("/source/{workspace_id}/analyze", status_code=202)
 async def analyze_workspace(workspace_id: str):
     workspace = await require_workspace(workspace_id)
-    if workspace.status != "ready":
+    recoverable = workspace.status == "failed" and workspace.root_path and Path(workspace.root_path).is_dir()
+    if workspace.status != "ready" and not recoverable:
         raise HTTPException(409, "Source workspace is not ready")
     task = await create_task(workspace.project_id, "source_analysis")
     workspace.status, workspace.task_id, workspace.error = "analyzing", task.task_id, None
@@ -541,8 +569,9 @@ async def compare_source_audit(workspace_id: str):
     workspace = await require_workspace(workspace_id)
     if not workspace.analysis:
         raise HTTPException(409, "Run source analysis before comparing")
-    files = source_code.list_project_files(Path(workspace.root_path))
-    current = source_code.analyze_source(Path(workspace.root_path), files)
+    root = Path(workspace.root_path)
+    files = await asyncio.to_thread(source_code.list_project_files, root)
+    current = await asyncio.to_thread(source_code.analyze_source, root, files)
     before = workspace.analysis.get("issues", [])
     old_keys = {(item.get("rule"), item.get("file_path")) for item in before}
     new_keys = {(item.get("rule"), item.get("file_path")) for item in current.get("issues", [])}
@@ -568,8 +597,23 @@ async def source_fix_summary(workspace_id: str, job_id: str | None = None):
     current_analysis_error = ""
     suggestions = []
     changes: list[FileChange] = []
-    verification = {"status": "not_started", "run_id": None, "exit_code": None,
-                    "duration_seconds": None, "error": None, "commands": [], "results": [], "output": ""}
+    verification = {"status": "not_started", "result": "pending", "run_id": None, "exit_code": None,
+                    "duration_seconds": None, "error": None, "progress": 0, "current_check": "",
+                    "checks": [], "commands": [], "results": [], "output": ""}
+    runs = await VerificationRun.find(VerificationRun.workspace_id == workspace_id).sort("-created_at").limit(1).to_list()
+    if runs:
+        run = runs[0]
+        verification_status = {"queued": "pending", "running": "running", "passed": "passed", "failed": "failed"}.get(run.status, run.status)
+        stale = run.status == "passed" and Path(workspace.root_path).is_dir() and native_verification.workspace_fingerprint(Path(workspace.root_path)) != run.fingerprint
+        if stale:
+            verification_status = "failed"
+        verification = {"status": verification_status, "result": "fail" if stale else run.result,
+                        "run_id": str(run.id), "exit_code": 0 if verification_status == "passed" else 1,
+                        "duration_seconds": run.duration_seconds,
+                        "error": "Files changed after verification. Run final verification again." if stale else run.error,
+                        "progress": run.progress, "current_check": run.current_check,
+                        "checks": run.checks, "commands": [item.get("name", "") for item in run.checks],
+                        "results": [], "output": ""}
     if job:
         stored_suggestions = await FixSuggestion.find(FixSuggestion.job_id == job.job_id).sort("created_at").to_list()
         suggestions = await suggestions_review_out(stored_suggestions, workspace)
@@ -577,31 +621,15 @@ async def source_fix_summary(workspace_id: str, job_id: str | None = None):
             for key in ("old_text", "new_text", "original_file", "modified_file", "diff", "explanation"):
                 reviewed[key] = redact_sensitive(str(reviewed.get(key, "")))
         changes = await FileChange.find(FileChange.job_id == job.job_id).sort("created_at").to_list()
-        runs = await SandboxRun.find(SandboxRun.job_id == job.job_id).sort("-created_at").limit(1).to_list()
-        if runs:
-            run = runs[0]
-            result_rows = job.test_results or []
-            verification_status = {"queued": "pending", "running": "running", "completed": "passed",
-                                   "failed": "failed"}.get(run.status, run.status)
-            if run.status == "completed":
-                if not result_rows or all(item.get("exit_code") is None for item in result_rows):
-                    verification_status = "not_run"
-                elif any(item.get("exit_code") is None for item in result_rows):
-                    verification_status = "partial"
-                elif run.exit_code != 0:
-                    verification_status = "failed"
-            verification = {"status": verification_status, "run_id": str(run.id), "exit_code": run.exit_code,
-                            "duration_seconds": run.duration_seconds, "error": run.error,
-                            "commands": run.commands, "results": result_rows,
-                            "output": redact_sensitive(run.output)}
 
     if analysis:
         current_keys = {(item.get("rule", ""), item.get("file_path", ""))
                         for item in analysis.get("issues", []) if item.get("file_path")}
         if any(item.status == "applied" for item in changes) and Path(workspace.root_path).is_dir():
             try:
-                current_files = source_code.list_project_files(Path(workspace.root_path))
-                current = source_code.analyze_source(Path(workspace.root_path), current_files)
+                root = Path(workspace.root_path)
+                current_files = await asyncio.to_thread(source_code.list_project_files, root)
+                current = await asyncio.to_thread(source_code.analyze_source, root, current_files)
                 current_keys = {(item.get("rule", ""), item.get("file_path", "")) for item in current.get("issues", [])}
             except (OSError, ValueError) as exc:
                 current_analysis_error = str(exc)[:300]
@@ -654,7 +682,7 @@ async def get_fix_job(job_id: str):
     return {"job_id": job.job_id, "project_id": job.project_id, "workspace_id": job.workspace_id,
             "status": job.status, "source_type": job.source_type, "local_branch": job.local_branch,
             "provider": job.provider, "model": job.model, "modified_files": job.modified_files,
-            "test_results": job.test_results, "error": job.error,
+            "test_results": job.test_results, "error": job.error, "apply_report": job.apply_report,
             "suggestions": await suggestions_review_out(suggestions, workspace), "created_at": job.created_at}
 
 
@@ -759,6 +787,35 @@ async def apply_fixes(job_id: str):
     return task_out(task)
 
 
+@router.post("/fixes/{job_id}/apply-all", status_code=202)
+async def apply_all_fixes(job_id: str, payload: ApplyAllPayload = ApplyAllPayload()):
+    if not payload.confirm:
+        raise HTTPException(409, "Confirm Apply All Fixes before changing source files")
+    job = await require_fix(job_id)
+    items = await FixSuggestion.find(FixSuggestion.job_id == job_id).to_list()
+    rejected = [item for item in items if item.status == "rejected"]
+    eligible = [item for item in items if item.status in {"suggested", "approved"}]
+    if not eligible:
+        raise HTTPException(409, "No eligible AI-generated fixes are available to apply")
+    if any(item.risk != "low" for item in eligible) and not payload.approve_risky:
+        raise HTTPException(409, "Medium or high-risk suggestions require explicit confirmation before Apply All Fixes")
+    newly_approved = []
+    for item in eligible:
+        if item.status == "suggested":
+            item.status, item.updated_at = "approved", now()
+            await item.save()
+            newly_approved.append(str(item.id))
+    if newly_approved:
+        await FixHistory(project_id=job.project_id, workspace_id=job.workspace_id, job_id=job_id,
+                         event="suggestions_approved",
+                         details={"suggestion_ids": newly_approved, "apply_all": True}).insert()
+    task = await create_task(job.project_id, "source_fix_apply")
+    await enqueue_source_task(task, apply_source_fixes_job,
+                       [job.workspace_id, job_id, task.task_id, job.project_id, True])
+    return {**task_out(task), "approved": [str(item.id) for item in eligible],
+            "skipped_rejected": [str(item.id) for item in rejected]}
+
+
 @router.post("/fixes/{job_id}/rollback")
 async def rollback_fixes(job_id: str, payload: RollbackPayload = RollbackPayload()):
     job = await require_fix(job_id)
@@ -803,6 +860,152 @@ async def rollback_fixes(job_id: str, payload: RollbackPayload = RollbackPayload
     return {"rolled_back": restored}
 
 
+def verification_out(run: VerificationRun) -> dict[str, Any]:
+    return {"run_id": str(run.id), "status": run.status, "result": run.result, "progress": run.progress,
+            "current_check": run.current_check, "checks": run.checks, "error": run.error,
+            "duration_seconds": run.duration_seconds, "fingerprint": run.fingerprint,
+            "created_at": run.created_at, "completed_at": run.completed_at}
+
+
+@router.post("/source/{workspace_id}/final-verification", status_code=202)
+async def start_final_verification(workspace_id: str):
+    workspace = await require_workspace(workspace_id)
+    if not workspace.analysis:
+        raise HTTPException(409, "Run source analysis before final verification")
+    if workspace.status != "ready" or not Path(workspace.root_path).is_dir():
+        raise HTTPException(409, "The source workspace is not ready for verification")
+    jobs = await FixJob.find(FixJob.workspace_id == workspace_id).sort("-created_at").limit(1).to_list()
+    job = jobs[0] if jobs else None
+    if job and job.status in {"generating", "applying", "testing"}:
+        raise HTTPException(409, "Wait for the current fix task to finish before final verification")
+    if job:
+        pending = await FixSuggestion.find(FixSuggestion.job_id == job.job_id, FixSuggestion.status == "approved").count()
+        if pending:
+            raise HTTPException(409, "Apply approved changes before final verification")
+    run = VerificationRun(workspace_id=workspace_id, project_id=workspace.project_id, job_id=job.job_id if job else None)
+    await run.insert()
+    task = await create_task(workspace.project_id, "source_verify")
+    run.task_id = task.task_id
+    await run.save()
+    workspace.task_id = task.task_id
+    workspace.updated_at = now()
+    await workspace.save()
+    try:
+        await enqueue_source_task(task, verify_source_job, [str(run.id), task.task_id, workspace.project_id])
+    except HTTPException:
+        run.status, run.result, run.error = "failed", "fail", "Task queue unavailable"
+        await run.save()
+        raise
+    return {"run_id": str(run.id), "status": run.status, "task": task_out(task)}
+
+
+@router.get("/source/{workspace_id}/final-verification")
+async def get_final_verification(workspace_id: str):
+    await require_workspace(workspace_id)
+    runs = await VerificationRun.find(VerificationRun.workspace_id == workspace_id).sort("-created_at").limit(1).to_list()
+    if not runs:
+        return {"status": "not_started", "result": "pending", "checks": [], "progress": 0, "current_check": ""}
+    return verification_out(runs[0])
+
+
+@router.post("/source/{workspace_id}/verify")
+async def verify_workspace(workspace_id: str, payload: VerifyPayload = VerifyPayload()):
+    workspace = await require_workspace(workspace_id)
+    if not workspace.analysis:
+        raise HTTPException(409, "Run source analysis before final verification")
+    comparison = await compare_source_audit(workspace_id)
+    docker = {"available": False, "status": "not_run", "message": "Docker verification was not requested."}
+    if payload.run_docker:
+        jobs = await FixJob.find(FixJob.workspace_id == workspace_id).sort("-created_at").limit(1).to_list()
+        if not jobs or not jobs[0].modified_files:
+            docker = {"available": False, "status": "not_run", "message": "Apply approved changes before Docker verification."}
+        else:
+            try:
+                queued = await run_job_sandbox(jobs[0].job_id)
+                docker = {"available": True, "status": "queued", "message": "Docker verification was queued.", "run_id": queued["run_id"], "task": queued["task"]}
+            except HTTPException as exc:
+                docker = {"available": False, "status": "unavailable", "message": str(exc.detail)}
+    elif not settings.sandbox_enabled:
+        docker = {"available": False, "status": "disabled", "message": "Docker sandbox is disabled. Static source checks still ran."}
+    return {
+        "workspace_id": workspace_id,
+        "comparison": comparison,
+        "docker": docker,
+        "limitations": "Successful builds or tests do not prove improved rankings or AI visibility. Verification reports source-check and optional build evidence only.",
+    }
+
+
+async def require_push_repository(repository_id: str) -> tuple[GithubRepository, SourceWorkspace, str]:
+    repository = await GithubRepository.get(repository_id) if ObjectId.is_valid(repository_id) else None
+    if not repository:
+        raise HTTPException(404, "GitHub repository not found")
+    workspace = await require_workspace(repository.workspace_id)
+    if workspace.source_type != "github" or workspace.status != "ready":
+        raise HTTPException(409, "The cloned repository is not ready for GitHub operations")
+    if not (Path(workspace.root_path) / ".git").exists():
+        raise HTTPException(409, "The cloned repository files are missing from the workspaces folder. Clone the repository again.")
+    try:
+        remote = source_code._parse_github_url(repository.repository_url)[2]
+        await asyncio.to_thread(validate_public_destination, remote)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, f"GitHub could not be reached: {exc}") from exc
+    return repository, workspace, remote
+
+
+@router.get("/github/repositories/{repository_id}/branches")
+async def list_repository_branches(repository_id: str):
+    repository, workspace, remote = await require_push_repository(repository_id)
+    try:
+        options = await asyncio.to_thread(source_code.github_push_options, Path(workspace.root_path), remote, workspace.base_branch)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {**options, "repository": f"{repository.owner}/{repository.name}", "repository_url": remote}
+
+
+@router.post("/github/repositories/{repository_id}/push")
+async def push_repository_changes(repository_id: str, payload: GitPushPayload):
+    if not payload.confirm:
+        raise HTTPException(409, "Confirm the GitHub push before sending changes")
+    repository, workspace, remote = await require_push_repository(repository_id)
+    workspace_id = str(workspace.id)
+    jobs = await FixJob.find(FixJob.workspace_id == workspace_id).sort("-created_at").limit(1).to_list()
+    if jobs and jobs[0].status in {"generating", "applying", "testing"}:
+        raise HTTPException(409, "Wait for the current fix task to finish before pushing")
+    runs = await VerificationRun.find(VerificationRun.workspace_id == workspace_id).sort("-created_at").limit(1).to_list()
+    if runs and runs[0].status in {"queued", "running"}:
+        raise HTTPException(409, "Wait for final verification to finish before pushing")
+    try:
+        result = await asyncio.to_thread(source_code.push_workspace_to_branch, Path(workspace.root_path), remote,
+                                         workspace.base_branch, payload.branch_name, payload.mode, payload.message)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    await FixHistory(project_id=workspace.project_id, workspace_id=workspace_id, job_id=workspace.task_id or "manual",
+                     event="git_push", details=result).insert()
+    return {**result, "repository": f"{repository.owner}/{repository.name}"}
+
+
+@router.post("/github/repositories/{repository_id}/commit")
+async def commit_repository_changes(repository_id: str, payload: GitCommitPayload):
+    if not payload.confirm:
+        raise HTTPException(409, "Confirm the commit before writing Git history")
+    repository = await GithubRepository.get(repository_id) if ObjectId.is_valid(repository_id) else None
+    if not repository:
+        raise HTTPException(404, "GitHub repository not found")
+    workspace = await require_workspace(repository.workspace_id)
+    try:
+        result = source_code.commit_local_changes(Path(workspace.root_path), payload.message, payload.branch_name, payload.create_branch)
+        if payload.push:
+            if not payload.confirm:
+                raise HTTPException(409, "Confirm the GitHub push before sending commits")
+            pushed = source_code.push_local_branch(Path(workspace.root_path), payload.branch_name or result["branch"])
+            result.update(pushed)
+        await FixHistory(project_id=workspace.project_id, workspace_id=str(workspace.id), job_id=workspace.task_id or "manual",
+                         event="git_commit", details=result).insert()
+        return result
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @router.post("/sandbox/{job_id}/run", status_code=202)
 async def run_job_sandbox(job_id: str):
     job = await require_fix(job_id)
@@ -844,6 +1047,11 @@ async def export_workspace(workspace_id: str):
                                                    FixSuggestion.status == "approved").count()
         if awaiting_apply:
             raise HTTPException(409, "Apply all approved suggestions before creating the fixed ZIP")
+    runs = await VerificationRun.find(VerificationRun.workspace_id == workspace_id).sort("-created_at").limit(1).to_list()
+    if not runs or runs[0].status != "passed" or runs[0].result != "pass":
+        raise HTTPException(409, "Final verification must pass before creating the fixed ZIP")
+    if native_verification.workspace_fingerprint(Path(workspace.root_path)) != runs[0].fingerprint:
+        raise HTTPException(409, "Files changed after verification. Run final verification again.")
     task = await create_task(workspace.project_id, "source_export")
     workspace.task_id = task.task_id
     workspace.export_info = {**workspace.export_info, "status": "processing", "error": None}
@@ -862,6 +1070,9 @@ async def export_workspace(workspace_id: str):
 @router.get("/source/{workspace_id}/download")
 async def download_workspace(workspace_id: str):
     workspace = await require_workspace(workspace_id)
+    runs = await VerificationRun.find(VerificationRun.workspace_id == workspace_id).sort("-created_at").limit(1).to_list()
+    if not runs or runs[0].status != "passed" or runs[0].result != "pass":
+        raise HTTPException(409, "Final verification must pass before downloading the ZIP")
     if workspace.export_info.get("status", "ready") != "ready" or not workspace.export_path or not Path(workspace.export_path).is_file():
         raise HTTPException(404, "Create a modified ZIP export first")
     path = Path(workspace.export_path).resolve()

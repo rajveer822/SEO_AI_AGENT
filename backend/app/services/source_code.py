@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -277,6 +278,14 @@ def _git_env() -> dict[str, str]:
     return env
 
 
+def _commit_identity() -> tuple[str, str]:
+    name = " ".join(settings.git_commit_name.split()) or "Searchlight"
+    email = settings.git_commit_email.strip() or "searchlight@localhost"
+    if len(name) > 80 or len(email) > 120 or "@" not in email or any(char in name + email for char in "\r\n"):
+        raise ValueError("Set GIT_COMMIT_NAME and GIT_COMMIT_EMAIL to a valid Git author name and email")
+    return name, email
+
+
 def inspect_github_repository(repository_url: str) -> dict[str, Any]:
     owner, name, clone_url = _parse_github_url(repository_url)
     validate_public_destination(clone_url)
@@ -452,12 +461,28 @@ class _HTMLSignals(HTMLParser):
             self.title_text += data.strip()
 
 
+ISSUE_GUIDE = {
+    "missing_title": ("On-page SEO", "Search engines and browsers use the title as the main page label.", "A clear title helps people and crawlers understand the page topic."),
+    "missing_meta_description": ("On-page SEO", "The description is the short summary often shown in search results.", "A useful summary can improve how clearly the page is presented."),
+    "missing_canonical": ("Indexability", "Canonical tags tell crawlers which URL is the preferred version of a page.", "This reduces duplicate-URL confusion."),
+    "missing_h1": ("Content structure", "The main heading tells readers and crawlers what the page is about.", "A single clear heading makes the page easier to understand."),
+    "missing_image_alt": ("Accessibility", "Alt text describes images for people and assistive tools.", "Pages become more usable and image context is clearer."),
+    "missing_structured_data": ("Structured data", "JSON-LD can describe page facts in a machine-readable way.", "This can help eligible rich results when the markup matches visible content."),
+    "missing_robots_txt": ("Crawlability", "robots.txt tells crawlers which paths they may request.", "A clear crawl policy avoids accidental blocking or confusion."),
+    "missing_sitemap": ("Crawlability", "A sitemap lists important URLs for discovery.", "Crawlers can find important pages more reliably."),
+    "robots_blocks_crawling": ("Indexability", "A site-wide disallow prevents crawlers from reading pages.", "Removing an unintended block restores crawl access."),
+    "heading_level_skip": ("Content structure", "Skipped heading levels make the outline harder to follow.", "A logical heading order improves readability."),
+}
+
+
 def _issue(rule: str, title: str, path: str, line: int, evidence: str, recommendation: str, severity: str = "Medium", audit_id: str | None = None) -> dict[str, Any]:
     evidence = redact_sensitive(evidence[:500])
     raw = f"{rule}:{path}:{line}:{evidence}".encode("utf-8", "replace")
+    category, why, improvement = ISSUE_GUIDE.get(rule, ("Technical SEO", "This finding can make the page harder to crawl, understand, or present clearly.", "Fixing it improves the recorded technical or content signal."))
     return {"id": f"src_{hashlib.sha256(raw).hexdigest()[:14]}", "rule": rule, "title": title, "file_path": path,
             "line": line or 1, "evidence": evidence, "recommendation": recommendation, "severity": severity,
-            "audit_issue_id": audit_id}
+            "audit_issue_id": audit_id, "category": category, "explanation": recommendation,
+            "why_it_matters": why, "expected_improvement": improvement}
 
 
 def analyze_source(root: Path, files: list[dict[str, Any]], audit_issues: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -653,7 +678,7 @@ def source_context(root: Path, paths: list[str], max_total: int = 36000) -> list
     return output
 
 
-def export_zip(root: Path, output: Path) -> dict[str, int]:
+def export_zip(root: Path, output: Path, extra_files: dict[str, str] | None = None) -> dict[str, int]:
     count = added = deleted = 0
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(prefix=f".{output.stem}-", suffix=".tmp", dir=output.parent, delete=False) as temp:
@@ -671,14 +696,308 @@ def export_zip(root: Path, output: Path) -> dict[str, int]:
                         continue
                     archive.write(path, relative)
                     count += 1
+            for name, content in (extra_files or {}).items():
+                relative = safe_relative_path(name)
+                archive.writestr(relative, content)
+                count += 1
         with zipfile.ZipFile(temporary) as archive:
             if archive.testzip() is not None:
                 raise ValueError("The generated source ZIP failed its integrity check")
+            if not archive.namelist():
+                raise ValueError("The generated source ZIP is empty")
         os.replace(temporary, output)
     except Exception:
         temporary.unlink(missing_ok=True)
         raise
     return {"file_count": count, "added_files": added, "deleted_files": deleted}
+
+
+def commit_local_changes(root: Path, message: str, branch_name: str | None = None, create_branch: bool = False) -> dict[str, Any]:
+    if not (root / ".git").exists():
+        raise ValueError("This workspace is not a Git repository")
+    cleaned = " ".join(message.split())
+    if len(cleaned) < 8 or len(cleaned) > 180:
+        raise ValueError("Enter a commit message between 8 and 180 characters")
+    env = _git_env()
+    author_name, author_email = _commit_identity()
+    pending = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
+                             capture_output=True, text=True, timeout=10, check=False, env=env)
+    if pending.returncode:
+        raise ValueError("Could not read the local Git status")
+    if not pending.stdout.strip():
+        raise ValueError("There are no local changes to commit")
+    if create_branch:
+        branch = validate_branch_name(branch_name or "")
+        exists = subprocess.run(["git", "-C", str(root), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+                                capture_output=True, text=True, timeout=10, check=False, env=env)
+        switch = ["git", "-C", str(root), "switch", branch] if exists.returncode == 0 else ["git", "-C", str(root), "switch", "--create", branch]
+        created = subprocess.run(switch, capture_output=True, text=True, timeout=10, check=False, env=env)
+        if created.returncode:
+            raise ValueError("Could not switch to the requested local branch")
+    status = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
+                            capture_output=True, text=True, timeout=10, check=False, env=env)
+    if status.returncode:
+        raise ValueError("Could not read the local Git status")
+    if not status.stdout.strip():
+        raise ValueError("There are no local changes to commit")
+    added = subprocess.run(["git", "-C", str(root), "add", "-A"], capture_output=True, text=True, timeout=20, check=False, env=env)
+    if added.returncode:
+        raise ValueError("Could not stage workspace changes")
+    committed = subprocess.run(["git", "-C", str(root), "-c", f"user.name={author_name}", "-c", f"user.email={author_email}",
+                                "commit", "-m", cleaned],
+                               capture_output=True, text=True, timeout=20, check=False, env=env)
+    if committed.returncode:
+        detail = (committed.stderr or committed.stdout or "Git commit failed").strip().splitlines()
+        raise ValueError(detail[-1] if detail else "Git commit failed")
+    current = subprocess.run(["git", "-C", str(root), "branch", "--show-current"],
+                             capture_output=True, text=True, timeout=10, check=False, env=env)
+    sha = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                         capture_output=True, text=True, timeout=10, check=False, env=env)
+    return {"branch": current.stdout.strip(), "commit": sha.stdout.strip(), "message": cleaned, "pushed": False}
+
+
+def push_local_branch(root: Path, remote_branch: str) -> dict[str, Any]:
+    branch = validate_branch_name(remote_branch)
+    env = _git_env()
+    pushed = subprocess.run(["git", "-C", str(root), "push", "-u", "origin", f"HEAD:{branch}"],
+                            capture_output=True, text=True, timeout=60, check=False, env=env)
+    if pushed.returncode:
+        raise ValueError("GitHub push failed. Check backend credentials and branch permissions.")
+    return {"branch": branch, "pushed": True}
+
+
+_PUSH_LOCKS: dict[str, threading.Lock] = {}
+_PUSH_LOCKS_GUARD = threading.Lock()
+
+
+def _git(root: Path, *args: str, env: dict[str, str] | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    command = ["git", "-C", str(root), "-c", f"core.hooksPath={os.devnull}", *args]
+    try:
+        return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, check=False, env=env or _git_env())
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("The Git operation timed out. Check the network connection and try again.") from exc
+
+
+def _git_ok(root: Path, *args: str, error: str, env: dict[str, str] | None = None, timeout: int = 30) -> str:
+    result = _git(root, *args, env=env, timeout=timeout)
+    if result.returncode:
+        raise ValueError(error)
+    return result.stdout.strip()
+
+
+def _remote_error(output: str, action: str) -> str:
+    text = output.lower()
+    if any(marker in text for marker in ("authentication failed", "could not read username", "invalid username",
+                                          "terminal prompts disabled", "returned error: 401")):
+        return f"{action} failed: GitHub authentication failed. Check GITHUB_TOKEN in the backend environment."
+    if any(marker in text for marker in ("protected branch", "gh006", "gh013", "repository rule", "ruleset")):
+        return f"{action} failed: this branch is protected by GitHub rules. Push to a new branch and open a pull request."
+    if any(marker in text for marker in ("permission to", "returned error: 403", "denied to", "write access")):
+        return f"{action} failed: the configured GitHub token does not have write access to this repository."
+    if any(marker in text for marker in ("stale info", "non-fast-forward", "fetch first", "[rejected]")):
+        return f"{action} failed: the target branch changed on GitHub during the push. Nothing was overwritten. Refresh the branch list and try again."
+    if "repository not found" in text or "returned error: 404" in text:
+        return f"{action} failed: the repository was not found or the GitHub token cannot access it."
+    if any(marker in text for marker in ("could not resolve host", "unable to access", "failed to connect")):
+        return f"{action} failed: GitHub could not be reached. Check the network connection."
+    if "cannot lock ref" in text or "exists; cannot create" in text:
+        return f"{action} failed: the branch name conflicts with an existing branch name on GitHub."
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    detail = redact_sensitive(lines[-1])[:200] if lines else "unknown Git error"
+    return f"{action} failed: {detail}"
+
+
+def list_remote_branches(root: Path, remote: str) -> dict[str, str]:
+    result = _git(root, "ls-remote", "--heads", remote, timeout=40)
+    if result.returncode:
+        raise ValueError(_remote_error(result.stderr or result.stdout, "Loading GitHub branches"))
+    branches: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref.startswith("refs/heads/"):
+            branches[ref[len("refs/heads/"):]] = sha
+    return branches
+
+
+def checked_out_branch(root: Path) -> str:
+    try:
+        head = (root / ".git" / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    prefix = "ref: refs/heads/"
+    return head[len(prefix):] if head.startswith(prefix) else ""
+
+
+def _workspace_git_state(root: Path, base_branch: str) -> dict[str, Any]:
+    if not (root / ".git").exists():
+        raise ValueError("This workspace is not a Git repository")
+    current = _git_ok(root, "branch", "--show-current", error="Could not read the current branch")
+    if not current:
+        raise ValueError("The workspace is in a detached HEAD state. Check out a local branch before pushing.")
+    head = _git_ok(root, "rev-parse", "--verify", "HEAD", error="Could not read the current commit")
+    status = _git(root, "status", "--porcelain", "--untracked-files=all")
+    if status.returncode:
+        raise ValueError("Could not read the local Git status")
+    changes = [line for line in status.stdout.splitlines() if line.strip()]
+    base = _git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{base_branch}^{{commit}}") if base_branch else None
+    base_sha = base.stdout.strip() if base is not None and base.returncode == 0 else ""
+    if base_sha:
+        cloned = _git(root, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base_branch}^{{commit}}")
+        cloned_sha = cloned.stdout.strip() if cloned.returncode == 0 else ""
+        if cloned_sha and cloned_sha != base_sha and _git(root, "merge-base", "--is-ancestor", cloned_sha, base_sha).returncode == 0:
+            base_sha = cloned_sha
+    commits = 0
+    if base_sha:
+        count = _git(root, "rev-list", "--count", f"{base_sha}..{head}")
+        commits = int(count.stdout.strip() or 0) if count.returncode == 0 else 0
+    return {"current_branch": current, "head": head, "base_sha": base_sha,
+            "uncommitted_files": len(changes), "local_commits": commits}
+
+
+def github_push_options(root: Path, remote: str, base_branch: str) -> dict[str, Any]:
+    state = _workspace_git_state(root, base_branch)
+    branches = list_remote_branches(root, remote)
+    return {"current_branch": state["current_branch"], "base_branch": base_branch,
+            "branches": sorted(branches, key=str.lower),
+            "uncommitted_files": state["uncommitted_files"], "local_commits": state["local_commits"],
+            "has_changes": bool(state["uncommitted_files"]) or state["head"] != state["base_sha"],
+            "authenticated": bool(settings.github_token.strip())}
+
+
+def _identity_env() -> dict[str, str]:
+    name, email = _commit_identity()
+    env = _git_env()
+    env.update({"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email})
+    return env
+
+
+def _snapshot_commit(root: Path, head: str, message: str, env: dict[str, str]) -> str:
+    """Build a commit of the working tree without touching HEAD, the index, or files."""
+    with tempfile.TemporaryDirectory(prefix="searchlight-index-") as temporary:
+        index_env = {**env, "GIT_INDEX_FILE": str(Path(temporary) / "index")}
+        _git_ok(root, "read-tree", head, error="Could not prepare the workspace changes", env=index_env)
+        _git_ok(root, "add", "-A", error="Could not stage workspace changes", env=index_env, timeout=60)
+        tree = _git_ok(root, "write-tree", error="Could not prepare the workspace changes", env=index_env)
+    if tree == _git_ok(root, "rev-parse", f"{head}^{{tree}}", error="Could not read the current commit"):
+        return head
+    return _git_ok(root, "commit-tree", tree, "-p", head, "-m", message,
+                   error="Could not create the commit", env=env)
+
+
+def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
+    return _git(root, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
+
+
+def _fetch_target(root: Path, remote: str, target: str, ref: str) -> str:
+    fetched = _git(root, "fetch", "--no-tags", "--no-write-fetch-head", remote, f"+refs/heads/{target}:{ref}", timeout=90)
+    if fetched.returncode:
+        raise ValueError(_remote_error(fetched.stderr or fetched.stdout, f"Fetching branch {target}"))
+    return _git_ok(root, "rev-parse", "--verify", f"{ref}^{{commit}}", error=f"Could not read branch {target}")
+
+
+def _ensure_shared_history(root: Path, remote: str, target: str, ref: str, source: str, target_sha: str) -> None:
+    if _git(root, "merge-base", source, target_sha).returncode == 0:
+        return
+    shallow = _git(root, "rev-parse", "--is-shallow-repository").stdout.strip() == "true"
+    if shallow:
+        deepened = _git(root, "fetch", "--unshallow", "--no-tags", "--no-write-fetch-head", remote,
+                        f"+refs/heads/{target}:{ref}", timeout=120)
+        if deepened.returncode:
+            raise ValueError(_remote_error(deepened.stderr or deepened.stdout, f"Fetching history for {target}"))
+        if _git(root, "merge-base", source, target_sha).returncode == 0:
+            return
+    raise ValueError(f"Branch {target} does not share history with this workspace. Choose another branch or create a new one.")
+
+
+def push_workspace_to_branch(root: Path, remote: str, base_branch: str, target: str, mode: str, message: str) -> dict[str, Any]:
+    if mode not in {"existing", "new"}:
+        raise ValueError("Choose an existing branch or create a new branch")
+    target = target.strip()
+    if mode == "new":
+        validate_branch_name(target)
+    elif not target or len(target) > 255 or target.startswith("-") or _git(root, "check-ref-format", f"refs/heads/{target}").returncode:
+        raise ValueError("Select a valid existing branch")
+    cleaned = " ".join(message.split())
+    if len(cleaned) < 8 or len(cleaned) > 180:
+        raise ValueError("Enter a commit message between 8 and 180 characters")
+    if remote.startswith("https://github.com/") and not settings.github_token.strip():
+        raise ValueError("GitHub authentication is not configured. Set GITHUB_TOKEN in the backend environment.")
+
+    with _PUSH_LOCKS_GUARD:
+        lock = _PUSH_LOCKS.setdefault(str(root.resolve()), threading.Lock())
+    if not lock.acquire(blocking=False):
+        raise ValueError("Another push is already running for this workspace")
+    ref = "refs/searchlight/push-target"
+    try:
+        state = _workspace_git_state(root, base_branch)
+        current, head = state["current_branch"], state["head"]
+        if _git(root, "ls-files", "--unmerged").stdout.strip():
+            raise ValueError("The workspace has unresolved merge conflicts. Resolve them before pushing.")
+        branches = list_remote_branches(root, remote)
+        if mode == "new" and target in branches:
+            raise ValueError(f"Branch {target} already exists on GitHub. Choose a different name or push to it as an existing branch.")
+        if mode == "new":
+            clash = next((name for name in branches if name.startswith(f"{target}/") or target.startswith(f"{name}/")), None)
+            if clash:
+                raise ValueError(f"Branch name {target} conflicts with the existing branch {clash}.")
+        if mode == "existing" and target not in branches:
+            raise ValueError(f"Branch {target} no longer exists on GitHub. Refresh the branch list.")
+
+        env = _identity_env()
+        source = _snapshot_commit(root, head, cleaned, env) if state["uncommitted_files"] else head
+        if state["base_sha"] and source == state["base_sha"]:
+            raise ValueError("There are no workspace changes to push. Apply fixes in the Source Workspace first.")
+
+        pushed_commit, strategy, expected = source, "created", ""
+        if mode == "existing":
+            expected = _fetch_target(root, remote, target, ref)
+            _ensure_shared_history(root, remote, target, ref, source, expected)
+            if source == expected or _is_ancestor(root, source, expected):
+                raise ValueError(f"Branch {target} already contains these workspace changes.")
+            if _is_ancestor(root, expected, source):
+                strategy = "fast_forward"
+            else:
+                merged = _git(root, "merge-tree", "--write-tree", "--name-only", "--no-messages", expected, source, timeout=60)
+                lines = [line for line in merged.stdout.splitlines() if line.strip()]
+                if merged.returncode == 1:
+                    files = ", ".join(lines[1:6]) or "one or more files"
+                    raise ValueError(f"Merge conflict with {target} in {files}. Nothing was pushed and your workspace is unchanged. Create a new branch instead.")
+                if merged.returncode or not lines:
+                    raise ValueError(f"Could not combine the workspace changes with {target}. Nothing was pushed.")
+                tree = lines[0]
+                if tree == _git_ok(root, "rev-parse", f"{expected}^{{tree}}", error=f"Could not read branch {target}"):
+                    raise ValueError(f"Branch {target} already contains these workspace changes.")
+                pushed_commit = _git_ok(root, "commit-tree", tree, "-p", expected, "-p", source,
+                                        "-m", f"Merge workspace changes into {target}: {cleaned}",
+                                        error="Could not create the merge commit", env=env)
+                strategy = "merged"
+
+        lease = f"--force-with-lease=refs/heads/{target}:{expected}"
+        pushed = _git(root, "push", "--porcelain", lease, remote, f"{pushed_commit}:refs/heads/{target}", timeout=90)
+        if pushed.returncode:
+            action = "Creating the branch" if mode == "new" else "Pushing to GitHub"
+            raise ValueError(_remote_error(f"{pushed.stdout}\n{pushed.stderr}", action))
+
+        committed = False
+        warning = None
+        if source != head:
+            advanced = _git(root, "update-ref", "-m", f"commit: {cleaned}", f"refs/heads/{current}", source, head)
+            if advanced.returncode == 0:
+                committed = True
+                if _git(root, "reset", "--quiet", "--mixed", source).returncode:
+                    warning = "The push succeeded, but the local index could not be refreshed. Your files are unchanged."
+            else:
+                warning = "The push succeeded, but the local branch changed meanwhile, so the local commit was not recorded."
+        return {"branch": target, "current_branch": current, "commit": pushed_commit, "message": cleaned,
+                "mode": mode, "strategy": strategy, "committed": committed, "pushed": True, "warning": warning}
+    finally:
+        try:
+            _git(root, "update-ref", "-d", ref)
+        except ValueError:
+            pass
+        lock.release()
 
 
 def validate_project_file(path: str, text: str, root: Path) -> str:

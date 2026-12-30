@@ -12,7 +12,28 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from app.core.config import settings
-from app.services.source_code import IGNORED_DIRS, file_contains_secret, is_sensitive_source
+from app.services.source_code import IGNORED_DIRS, is_sensitive_source
+
+
+_CREDENTIAL_BYTES = (
+    re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+    re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,})\b"),
+)
+
+
+def _contains_credential_material(path: Path) -> bool:
+    overlap = 512
+    tail = b""
+    try:
+        with path.open("rb") as stream:
+            while chunk := stream.read(128 * 1024):
+                content = tail + chunk
+                if any(pattern.search(content) for pattern in _CREDENTIAL_BYTES):
+                    return True
+                tail = content[-overlap:]
+    except OSError:
+        return True
+    return False
 
 
 class SandboxUnavailable(RuntimeError):
@@ -38,7 +59,22 @@ def docker_status() -> dict[str, str]:
     return {"status": "daemon_unavailable", "message": "Docker daemon is unavailable to the Celery worker. Check the socket mount and daemon health."}
 
 
-def container_create_args(docker: str, name: str, image: str, command: list[str]) -> list[str]:
+def _make_workspace_writable(docker: str, name: str, image: str) -> bool:
+    inspected = subprocess.run(
+        [docker, "inspect", "-f", "{{range .Mounts}}{{if eq .Destination \"/workspace\"}}{{.Name}}{{end}}{{end}}", name],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    volume = (inspected.stdout or "").strip()
+    if inspected.returncode or not volume:
+        return False
+    fixed = subprocess.run(
+        [docker, "run", "--rm", "--user", "0:0", "--network", "none", "--volume", f"{volume}:/workspace", image, "chown", "-R", "65534:65534", "/workspace"],
+        capture_output=True, text=True, timeout=180, check=False,
+    )
+    return fixed.returncode == 0
+
+
+def container_create_args(docker: str, name: str, image: str, command: list[str], network: str | None = None) -> list[str]:
     memory = settings.sandbox_memory_limit.strip()
     match = re.fullmatch(r"([1-9][0-9]*)(m|g)", memory, flags=re.I)
     memory_mb = int(match.group(1)) * (1024 if match and match.group(2).lower() == "g" else 1) if match else 0
@@ -46,11 +82,12 @@ def container_create_args(docker: str, name: str, image: str, command: list[str]
         memory = "2048m"
     raw_cpus = float(settings.sandbox_cpu_limit)
     cpus = min(max(raw_cpus, 0.25), 8) if math.isfinite(raw_cpus) else 2
-    network = "bridge" if settings.sandbox_network_enabled else "none"
-    return [docker, "create", "--name", name, "--network", network, "--cpus", str(cpus), "--memory", memory,
-            "--pids-limit", "128", "--security-opt", "no-new-privileges:true", "--cap-drop", "ALL", "--read-only",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=128m", "--user", "65534:65534", "--env", "HOME=/tmp",
-            "--env", "TMPDIR=/tmp", "--volume", "/workspace",
+    selected_network = network or ("bridge" if settings.sandbox_network_enabled else "none")
+    return [docker, "create", "--name", name, "--network", selected_network, "--cpus", str(cpus), "--memory", memory,
+            "--pids-limit", "512", "--security-opt", "no-new-privileges:true", "--cap-drop", "ALL", "--read-only",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m", "--user", "65534:65534", "--env", "HOME=/tmp",
+            "--env", "TMPDIR=/tmp", "--env", "npm_config_cache=/workspace/.npm", "--env", "NEXT_TELEMETRY_DISABLED=1",
+            "--volume", "/workspace",
             "--workdir", "/workspace", image, *command]
 
 
@@ -74,7 +111,7 @@ def _copy_project(source: Path, destination: Path) -> int:
             copied_files += 1
             if copied_files > 20000 or copied_bytes > 1024 * 1024 * 1024:
                 raise ValueError("Sandbox input exceeds its file or size limit")
-            if file_contains_secret(src, src.relative_to(source).as_posix()):
+            if _contains_credential_material(src):
                 continue
             dst = target_dir / name
             shutil.copyfile(src, dst, follow_symlinks=False)
@@ -94,14 +131,20 @@ def _commands(root: Path, project_type: str) -> tuple[str, list[tuple[str, list[
         if not isinstance(scripts, dict):
             scripts = {}
         commands = []
-        if (root / "node_modules").is_dir():
-            for label in ("lint", "typecheck", "build", "test"):
-                if label in scripts:
-                    commands.append((f"npm run {label}", ["npm", "run", label, "--if-present"]))
-            if not commands:
-                commands.append(("No supported npm scripts are configured", []))
-        else:
-            commands.append(("Build and tests not run: node_modules is absent and dependency installation is disabled", []))
+        if not (root / "node_modules").is_dir():
+            if (root / "package-lock.json").is_file():
+                commands.append(("npm ci", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]))
+            else:
+                commands.append(("npm install", ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"]))
+        for label in ("lint", "typecheck", "build", "test"):
+            if label in scripts:
+                command = ["npm", "run", label, "--if-present"]
+                script = str(scripts.get(label, ""))
+                if label == "test" and ("react-scripts" in script or "jest" in script):
+                    command.extend(["--", "--watchAll=false"])
+                commands.append((f"npm run {label}", command))
+        if not any(label.startswith("npm run ") for label, _command in commands):
+            commands.append(("No supported npm scripts are configured", []))
         return settings.sandbox_image_node, commands
     if project_type in {"Python web application", "Python"}:
         return settings.sandbox_image_python, [("python -m compileall -q .", ["python", "-m", "compileall", "-q", "."])]
@@ -144,13 +187,19 @@ def execute_sandbox(root: Path, project_type: str) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="seo-sandbox-") as temp:
         input_dir = Path(temp) / "project"
         _copy_project(root, input_dir)
+        install_failed = False
         for label, command in commands:
             if not command:
                 outputs.append({"command": label, "exit_code": None, "duration_seconds": 0, "output": "No command was executed."})
                 continue
+            if install_failed and label.startswith("npm run "):
+                outputs.append({"command": label, "exit_code": None, "duration_seconds": 0, "output": "Skipped because dependency installation failed."})
+                continue
+            installing = label in {"npm ci", "npm install"}
             name = "seo-sandbox-" + uuid.uuid4().hex[:16]
-            create = container_create_args(docker, name, image, command)
+            create = container_create_args(docker, name, image, command, network="bridge" if installing else None)
             command_start = time.monotonic()
+            command_timeout = min(max(timeout, 600), 1800) if installing or label.startswith("npm run ") else timeout
             output = ""
             exit_code = 125
             try:
@@ -159,21 +208,32 @@ def execute_sandbox(root: Path, project_type: str) -> dict[str, Any]:
                     raise SandboxUnavailable("Could not create the restricted sandbox container")
                 container_ids.append(name)
                 copied = subprocess.run([docker, "cp", str(input_dir) + os.sep + ".", name + ":/workspace/"],
-                                        capture_output=True, text=True, timeout=60, check=False)
+                                        capture_output=True, text=True, timeout=180, check=False)
                 if copied.returncode:
                     output = "Sandbox file staging failed."
                     exit_code = copied.returncode
+                elif not _make_workspace_writable(docker, name, image):
+                    output = "Sandbox workspace could not be made writable for the check."
+                    exit_code = 1
                 else:
                     launched = subprocess.run([docker, "start", "--attach", name], capture_output=True, text=True,
-                                              timeout=timeout, check=False)
+                                              timeout=command_timeout, check=False)
                     output = ((launched.stdout or "") + (launched.stderr or ""))[-12000:]
                     exit_code = launched.returncode
+                    if installing and exit_code == 0:
+                        saved = subprocess.run([docker, "cp", name + ":/workspace/node_modules", str(input_dir)],
+                                               capture_output=True, text=True, timeout=180, check=False)
+                        if saved.returncode or not (input_dir / "node_modules").is_dir():
+                            output = (output + "\nSandbox could not keep the installed dependencies for the next check.").strip()
+                            exit_code = saved.returncode or 1
             except subprocess.TimeoutExpired:
                 output = "Execution timed out and the sandbox container was terminated."
                 exit_code = 124
             finally:
                 subprocess.run([docker, "rm", "--force", "--volumes", name], capture_output=True, text=True,
                                timeout=20, check=False)
+            if installing and exit_code != 0:
+                install_failed = True
             outputs.append({"command": label, "exit_code": exit_code, "duration_seconds": round(time.monotonic() - command_start, 3), "output": output})
             if exit_code != 0:
                 total_exit = exit_code

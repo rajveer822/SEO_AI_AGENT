@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hatim Technologies — Mobile Promo</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --primary: #2563eb;
+      --secondary: #3b82f6;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 1080px;
+      height: 1440px;
+      overflow: hidden;
+      background: #020617;
+      color: #fff;
+      font-family: Inter, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: geometricPrecision;
+    }
+
+    .viewport {
+      position: relative;
+      width: 1080px;
+      height: 1440px;
+      overflow: hidden;
+    }
+
+    .stage {
+      position: relative;
+      width: 1080px;
+      height: 1920px;
+      overflow: hidden;
+    }
+
+    .bg {
+      position: absolute;
+      inset: -48px;
+      background-position: center;
+      background-size: cover;
+      opacity: 0;
+      will-change: transform, opacity;
+      filter: saturate(1.1) contrast(1.05) brightness(0.9);
+    }
+
+    .bg-soft { background-image: url("assets/bg-services-mobile.jpg"); background-position: center 62%; }
+    .bg-projects { background-image: url("assets/bg-projects-mobile.jpg"); }
+    .bg-city { background-image: url("assets/bg-city-enhanced.jpg"); background-position: center; }
+
+    .overlay {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(180deg, rgba(2, 6, 23, 0.78) 0%, rgba(2, 6, 23, 0.42) 28%, rgba(2, 6, 23, 0.55) 68%, rgba(2, 6, 23, 0.82) 100%),
+        radial-gradient(circle at 50% 18%, rgba(37, 99, 235, 0.2), transparent 42%);
+    }
+
+    .topbar {
+      position: absolute;
+      top: 64px;
+      left: 56px;
+      right: 56px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      z-index: 6;
+    }
+
+    .brand { display: flex; align-items: center; gap: 16px; }
+    .brand img {
+      width: 64px;
+      height: 64px;
+      border-radius: 16px;
+      object-fit: cover;
+      box-shadow: 0 10px 24px rgba(37, 99, 235, 0.35);
+    }
+    .brand strong {
+      font-family: Outfit, sans-serif;
+      font-size: 28px;
+      letter-spacing: 0.04em;
+      font-weight: 600;
+    }
+
+    .pill {
+      border: 1px solid rgba(255,255,255,0.2);
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 999px;
+      padding: 10px 16px;
+      font-size: 16px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      font-weight: 500;
+      color: #e0f2fe;
+    }
+
+    .scene {
+      position: absolute;
+      inset: 0;
+      z-index: 5;
+      opacity: 0;
+      will-change: opacity, transform;
+    }
+
+    .kicker {
+      color: #93c5fd;
+      font-size: 18px;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      font-weight: 600;
+      margin-bottom: 14px;
+    }
+
+    h2 {
+      font-family: Outfit, sans-serif;
+      font-weight: 600;
+      letter-spacing: -0.03em;
+      line-height: 1.12;
+      font-size: 56px;
+    }
+
+    .services {
+      padding: 188px 56px 80px;
+    }
+
+    .services p.lead {
+      margin-top: 18px;
+      font-size: 24px;
+      line-height: 1.45;
+      color: #e2e8f0;
+      max-width: 920px;
+    }
+
+    .list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      margin-top: 36px;
+    }
+
+    .item {
+      display: grid;
+      grid-template-columns: 72px 1fr;
+      align-items: center;
+      gap: 18px;
+      padding: 18px 20px;
+      border-radius: 20px;
+      background: rgba(8, 15, 32, 0.62);
+      border: 1px solid rgba(186, 230, 253, 0.18);
+      opacity: 0;
+      will-change: transform, opacity;
+    }
+
+    .num {
+      width: 58px;
+      height: 58px;
+      border-radius: 16px;
+      display: grid;
+      place-items: center;
+      font-family: Outfit, sans-serif;
+      font-size: 22px;
+      font-weight: 600;
+      background: linear-gradient(180deg, #3b82f6, #1d4ed8);
+    }
+
+    .item h3 {
+      font-family: Outfit, sans-serif;
+      font-size: 30px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+
+    .item span {
+      display: block;
+      margin-top: 4px;
+      color: #cbd5e1;
+      font-size: 20px;
+      line-height: 1.35;
+    }
+
+    .projects {
+      padding: 188px 56px 80px;
+      height: 100%;
+    }
+
+    .stage-card {
+      position: relative;
+      margin-top: 80px;
+      height: 980px;
+    }
+
+    .project {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 48px 12px;
+      opacity: 0;
+      will-change: transform, opacity;
+    }
+
+    .project .index {
+      color: #93c5fd;
+      font-size: 22px;
+      letter-spacing: 0.14em;
+      font-weight: 600;
+    }
+
+    .project h3 {
+      margin-top: 18px;
+      font-family: Outfit, sans-serif;
+      font-size: 92px;
+      font-weight: 600;
+      letter-spacing: -0.04em;
+      line-height: 0.95;
+    }
+
+    .project .tag {
+      margin-top: 22px;
+      color: #dbeafe;
+      font-size: 28px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      font-weight: 600;
+    }
+
+    .dots {
+      position: absolute;
+      left: 56px;
+      right: 56px;
+      top: 1348px;
+      bottom: auto;
+      display: flex;
+      gap: 10px;
+    }
+
+    .dot {
+      height: 8px;
+      flex: 1;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.28);
+      overflow: hidden;
+    }
+
+    .dot i {
+      display: block;
+      height: 100%;
+      width: 0;
+      background: #60a5fa;
+    }
+
+    .cta {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 160px 64px;
+    }
+
+    .cta h2 { font-size: 58px; }
+    .cta-row {
+      display: flex;
+      gap: 12px;
+      margin-top: 28px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .chip {
+      border-radius: 999px;
+      padding: 12px 18px;
+      background: rgba(37, 99, 235, 0.28);
+      border: 1px solid rgba(147, 197, 253, 0.32);
+      font-size: 20px;
+      font-weight: 500;
+    }
+    .button {
+      margin-top: 32px;
+      display: inline-flex;
+      background: #2563eb;
+      border-radius: 999px;
+      padding: 18px 36px;
+      font-size: 28px;
+      font-weight: 600;
+    }
+    .url {
+      margin-top: 18px;
+      font-size: 28px;
+      color: #dbeafe;
+      font-family: Outfit, sans-serif;
+      font-weight: 500;
+    }
+
+    .progress {
+      position: absolute;
+      left: 0;
+      top: 1432px;
+      bottom: auto;
+      height: 8px;
+      width: 0;
+      background: linear-gradient(90deg, #2563eb, #3b82f6, #60a5fa);
+      z-index: 8;
+    }
+  </style>
+</head>
+<body>
+  <div class="viewport">
+  <div class="stage">
+    <div class="bg bg-soft" id="bgSoft"></div>
+    <div class="bg bg-projects" id="bgProjects"></div>
+    <div class="bg bg-city" id="bgCity"></div>
+    <div class="overlay"></div>
+
+    <div class="topbar">
+      <div class="brand">
+        <img src="assets/logo.jpg" alt="Hatim Technologies logo" />
+        <strong>HATIM TECHNOLOGIES</strong>
+      </div>
+      <div class="pill">Bengaluru · Indore</div>
+    </div>
+
+    <section class="scene services" id="sServices">
+      <div class="kicker">Services</div>
+      <h2>AI, Cloud &amp;<br />Software Engineering</h2>
+      <p class="lead">Enterprise AI, web and mobile apps, and cloud DevOps — production-ready engineering for startups and global teams.</p>
+      <div class="list" id="serviceList">
+        <article class="item"><div class="num">01</div><div><h3>Web Development</h3><span>Custom web applications with React, Node.js, and cloud-native architecture</span></div></article>
+        <article class="item"><div class="num">02</div><div><h3>Mobile App Development</h3><span>Native and cross-platform iOS and Android apps</span></div></article>
+        <article class="item"><div class="num">03</div><div><h3>AI &amp; Data Strategy</h3><span>Generative AI, LLM apps, RAG pipelines, and predictive ML</span></div></article>
+        <article class="item"><div class="num">04</div><div><h3>Cloud &amp; DevOps</h3><span>AWS, Azure, and GCP, CI/CD pipelines, and Kubernetes</span></div></article>
+        <article class="item"><div class="num">05</div><div><h3>UI/UX Design</h3><span>User research, wireframing, and interface design</span></div></article>
+        <article class="item"><div class="num">06</div><div><h3>Social Media Marketing</h3><span>Posts, reels, strategy, and multi-platform management</span></div></article>
+      </div>
+    </section>
+
+    <section class="scene projects" id="sProjects">
+      <div class="kicker">Our Work</div>
+      <h2>Products &amp; platforms<br />we’ve engineered</h2>
+      <div class="stage-card" id="projectStage">
+        <article class="project"><div class="index">01 / 06</div><h3>CashLabs</h3><div class="tag">Fintech / Payments</div></article>
+        <article class="project"><div class="index">02 / 06</div><h3>Eduqfix</h3><div class="tag">EdTech / Fintech</div></article>
+        <article class="project"><div class="index">03 / 06</div><h3>Pazo</h3><div class="tag">AI / Retail Ops</div></article>
+        <article class="project"><div class="index">04 / 06</div><h3>D-AI</h3><div class="tag">Artificial Intelligence</div></article>
+        <article class="project"><div class="index">05 / 06</div><h3>Carnivalist</h3><div class="tag">Events / Ticketing</div></article>
+        <article class="project"><div class="index">06 / 06</div><h3>BM2Pay</h3><div class="tag">Digital Payments</div></article>
+      </div>
+      <div class="dots" id="dots">
+        <div class="dot"><i></i></div>
+        <div class="dot"><i></i></div>
+        <div class="dot"><i></i></div>
+        <div class="dot"><i></i></div>
+        <div class="dot"><i></i></div>
+        <div class="dot"><i></i></div>
+      </div>
+    </section>
+
+    <section class="scene cta" id="sCta">
+      <div class="kicker">Ready to scale your vision?</div>
+      <h2>Build and grow with<br />Hatim Technologies</h2>
+      <div class="cta-row">
+        <div class="chip">Web Development</div>
+        <div class="chip">Social Media Marketing</div>
+        <div class="chip">Live Client Projects</div>
+      </div>
+      <div class="button">Let’s Connect →</div>
+      <div class="url">hatimtechnologies.in</div>
+    </section>
+
+    <div class="progress" id="progress"></div>
+  </div>
+  </div>
+
+  <script>
+    const clamp = (value, min = 0, max = 1) => Math.max(min, Math.min(max, value));
+    const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
+    const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+    const easeOutExpo = (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * t));
+
+    const bgSoft = document.getElementById("bgSoft");
+    const bgProjects = document.getElementById("bgProjects");
+    const bgCity = document.getElementById("bgCity");
+    const sServices = document.getElementById("sServices");
+    const sProjects = document.getElementById("sProjects");
+    const sCta = document.getElementById("sCta");
+    const items = [...document.querySelectorAll("#serviceList .item")];
+    const projects = [...document.querySelectorAll("#projectStage .project")];
+    const dots = [...document.querySelectorAll("#dots .dot i")];
+    const progress = document.getElementById("progress");
+
+    function setBg(el, opacity, t) {
+      const scale = 1.04 + t * 0.007;
+      el.style.opacity = String(opacity);
+      el.style.transform = `scale(${scale})`;
+    }
+
+    function seekPromo(time) {
+      const t = clamp(time, 0, 15);
+      const toProjects = easeInOutCubic(clamp((t - 6.82) / 0.38));
+      const toCta = easeInOutCubic(clamp((t - 13.18) / 0.38));
+
+      setBg(bgSoft, 1 - toProjects, t);
+      setBg(bgProjects, toProjects * (1 - toCta), t);
+      setBg(bgCity, toCta, t);
+
+      const servicesOn = 1 - toProjects;
+      const projectsOn = toProjects * (1 - toCta);
+      const ctaOn = toCta;
+
+      sServices.style.opacity = String(servicesOn);
+      sServices.style.transform = `translate3d(0, ${-28 * toProjects}px, 0)`;
+      sProjects.style.opacity = String(projectsOn);
+      sProjects.style.transform = `translate3d(0, ${(1 - toProjects) * 36 - 24 * toCta}px, 0)`;
+      sCta.style.opacity = String(ctaOn);
+      sCta.style.transform = `translate3d(0, ${(1 - toCta) * 28}px, 0)`;
+
+      items.forEach((el, index) => {
+        const start = 0.22 + index * 0.34;
+        const p = easeOutExpo(clamp((t - start) / 0.32));
+        el.style.opacity = String(p);
+        el.style.transform = `translate3d(${(1 - p) * 48}px, ${(1 - p) * 12}px, 0)`;
+      });
+
+      const projectStart = 7.18;
+      const slot = 0.98;
+      const trans = 0.26;
+      projects.forEach((el, index) => {
+        const appear = projectStart + index * slot;
+        const leave = appear + slot;
+        let opacity = 0;
+        let x = 72;
+        let scale = 0.96;
+        if (t >= appear - trans && t < appear) {
+          const p = easeOutExpo(clamp((t - (appear - trans)) / trans));
+          opacity = p;
+          x = (1 - p) * 72;
+          scale = 0.96 + 0.04 * p;
+        } else if (t >= appear && t < leave - (index === projects.length - 1 ? 0 : trans)) {
+          opacity = 1;
+          x = 0;
+          scale = 1;
+        } else if (index < projects.length - 1 && t >= leave - trans && t < leave) {
+          const p = easeInOutCubic(clamp((t - (leave - trans)) / trans));
+          opacity = 1 - p;
+          x = -64 * p;
+          scale = 1 - 0.03 * p;
+        } else if (index === projects.length - 1 && t >= appear) {
+          opacity = 1;
+          x = 0;
+          scale = 1;
+        }
+        el.style.opacity = String(opacity);
+        el.style.transform = `translate3d(${x}px, 0, 0) scale(${scale})`;
+      });
+
+      dots.forEach((el, index) => {
+        const appear = projectStart + index * slot;
+        const fill = clamp((t - appear) / slot);
+        el.style.width = `${(t >= appear ? Math.max(fill, 0.08) : 0) * 100}%`;
+      });
+
+      progress.style.width = `${(t / 15) * 100}%`;
+    }
+
+    window.seekPromo = seekPromo;
+    window.addEventListener("load", async () => {
+      await document.fonts.ready;
+      seekPromo(0);
+      document.body.dataset.ready = "1";
+    });
+  </script>
+</body>
+</html>

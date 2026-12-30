@@ -3,9 +3,9 @@ from pymongo import AsyncMongoClient
 from app.core.config import settings
 from app.models.documents import (
     AgentTask, ApplicationSettingsDocument, AuditIssue, AuditReport,
-    CrawlRun, CrawledPage, KeywordResearch, Project, User,
+    CrawlRun, CrawledPage, KeywordResearch, WebsiteKeywordPlan, Project, User,
     SourceWorkspace, SourceFile, GithubRepository, FixJob, FixSuggestion,
-    FileChange, SandboxRun, BuildResult, CodeSnapshot, FixHistory,
+    FileChange, SandboxRun, BuildResult, CodeSnapshot, FixHistory, VerificationRun,
     GoogleConnection, GoogleOAuthState, ProjectSearchConsole, SearchPerformanceSnapshot,
     URLInspection, SitemapRecord, SitemapSubmission, IndexingIssue, SEORecommendation,
     MonitoringConfiguration, GoogleSyncJob,
@@ -21,9 +21,9 @@ async def connect_database() -> None:
         await client.admin.command("ping")
         await init_beanie(database=client[settings.mongodb_database], document_models=[
             User, Project, CrawlRun, CrawledPage, AuditReport, AuditIssue,
-            KeywordResearch, AgentTask, ApplicationSettingsDocument,
+            KeywordResearch, WebsiteKeywordPlan, AgentTask, ApplicationSettingsDocument,
             SourceWorkspace, SourceFile, GithubRepository, FixJob, FixSuggestion,
-            FileChange, SandboxRun, BuildResult, CodeSnapshot, FixHistory,
+            FileChange, SandboxRun, BuildResult, CodeSnapshot, FixHistory, VerificationRun,
             GoogleConnection, GoogleOAuthState, ProjectSearchConsole, SearchPerformanceSnapshot,
             URLInspection, SitemapRecord, SitemapSubmission, IndexingIssue, SEORecommendation,
             MonitoringConfiguration, GoogleSyncJob,

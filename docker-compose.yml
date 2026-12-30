@@ -27,6 +27,8 @@ services:
     ports: ["8000:8000"]
     volumes:
       - ./workspaces:/srv/app/workspaces
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       mongodb: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -43,6 +45,8 @@ services:
     volumes:
       - ./workspaces:/srv/app/workspaces
       - /var/run/docker.sock:/var/run/docker.sock
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     group_add:
       - "${DOCKER_GID:?Set DOCKER_GID to the group ID reported by the Docker socket}"
     depends_on:
@@ -51,7 +55,6 @@ services:
   scheduler:
     build: ./backend
     command: celery -A app.tasks.celery_app:celery_app beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule
-    healthcheck: { disable: true }
     restart: unless-stopped
     env_file: .env
     environment:

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.core.config import settings
-from app.services import sandbox, source_code
+from app.services import native_verification, sandbox, source_code
 
 
 def make_zip(path: Path, entries: dict[str, str]) -> Path:
@@ -189,6 +189,58 @@ def test_generated_fix_must_match_issue_path_and_unique_source_text(tmp_path):
     assert source_code.validate_fix_suggestion(tmp_path, issue, candidate, allowed) is None
 
 
+def test_export_includes_verification_report_and_rejects_empty_archive(tmp_path):
+    (tmp_path / "index.html").write_text("<title>Site</title>", encoding="utf-8")
+    output = tmp_path / "exports" / "source.zip"
+    source_code.export_zip(tmp_path, output, extra_files={"verification-report.json": "{\"status\":\"checked\"}"})
+    with zipfile.ZipFile(output) as archive:
+        assert "verification-report.json" in archive.namelist()
+        assert archive.read("verification-report.json") == b'{"status":"checked"}'
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="empty"):
+        source_code.export_zip(empty, tmp_path / "exports" / "empty.zip")
+
+
+def test_native_verification_fails_when_a_relative_import_is_missing(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "App.js").write_text('import Login from "./login";\n', encoding="utf-8")
+    result = native_verification.run_native_verification(tmp_path, "HTML/CSS/JavaScript", {}, {})
+    imports = next(item for item in result["checks"] if item["id"] == "source_imports")
+    assert imports["status"] == "failed"
+    assert result["result"] == "fail"
+
+
+def test_native_verification_passes_a_static_workspace_without_a_frontend_build(tmp_path):
+    (tmp_path / "index.html").write_text("<html><head><title>Site</title></head><body><h1>Site</h1></body></html>", encoding="utf-8")
+    result = native_verification.run_native_verification(tmp_path, "HTML/CSS/JavaScript", {}, {})
+    assert result["result"] == "pass"
+    assert result["status"] == "passed"
+    assert all(item["status"] != "failed" for item in result["checks"] if item["required"])
+
+
+def test_commit_requires_git_repository(tmp_path):
+    (tmp_path / "index.html").write_text("<title>Site</title>", encoding="utf-8")
+    with pytest.raises(ValueError, match="Git repository"):
+        source_code.commit_local_changes(tmp_path, "Apply reviewed SEO source fixes")
+
+
+def test_commit_uses_configured_identity_and_reuses_existing_branch(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "git_commit_name", "Searchlight")
+    monkeypatch.setattr(settings, "git_commit_email", "searchlight@localhost")
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, text=True)
+    (tmp_path / "index.html").write_text("<title>Site</title>", encoding="utf-8")
+    first = source_code.commit_local_changes(tmp_path, "Apply reviewed SEO source fixes", "seo-fix", True)
+    (tmp_path / "index.html").write_text("<title>Updated</title>", encoding="utf-8")
+    second = source_code.commit_local_changes(tmp_path, "Apply reviewed SEO source fixes", "seo-fix", True)
+    author = subprocess.run(["git", "-C", str(tmp_path), "log", "-1", "--format=%an %ae"],
+                            capture_output=True, text=True, check=True)
+    assert first["branch"] == "seo-fix"
+    assert second["branch"] == "seo-fix"
+    assert first["commit"] != second["commit"]
+    assert author.stdout.strip() == "Searchlight searchlight@localhost"
+
+
 def test_export_excludes_credentials_and_git_metadata(tmp_path):
     (tmp_path / "index.html").write_text("<title>Site</title>", encoding="utf-8")
     (tmp_path / ".env.production.local").write_text("TOKEN=private-token-value", encoding="utf-8")
@@ -239,7 +291,30 @@ def test_sandbox_uses_only_known_project_commands(tmp_path):
     (tmp_path / "node_modules").mkdir()
     _, commands = sandbox._commands(tmp_path, "Next.js")
     assert commands == [("npm run build", ["npm", "run", "build", "--if-present"])]
-    assert all("install" not in " ".join(command).lower() for label, command in commands)
+    assert all(label not in {"npm ci", "npm install"} for label, _command in commands)
+
+
+def test_sandbox_copy_keeps_source_that_only_mentions_password_fields(tmp_path):
+    source = tmp_path / "source"
+    destination = tmp_path / "copied"
+    (source / "src").mkdir(parents=True)
+    (source / "src" / "login.jsx").write_text("const form = { password: formData.password };\n", encoding="utf-8")
+    (source / ".env").write_text("SECRET=value\n", encoding="utf-8")
+    sandbox._copy_project(source, destination)
+    assert (destination / "src" / "login.jsx").is_file()
+    assert not (destination / ".env").exists()
+
+
+def test_sandbox_installs_node_dependencies_when_missing(tmp_path):
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"build": "next build", "lint": "eslint", "test": "react-scripts test"}}), encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text("{}", encoding="utf-8")
+    _, commands = sandbox._commands(tmp_path, "Next.js")
+    assert commands[0] == ("npm ci", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    assert commands[1:] == [
+        ("npm run lint", ["npm", "run", "lint", "--if-present"]),
+        ("npm run build", ["npm", "run", "build", "--if-present"]),
+        ("npm run test", ["npm", "run", "test", "--if-present", "--", "--watchAll=false"]),
+    ]
 
 
 def test_sandbox_container_has_restricted_runtime_flags(monkeypatch):
@@ -281,6 +356,8 @@ def test_sandbox_timeout_fails_run_and_removes_container(tmp_path, monkeypatch):
         calls.append(command)
         if command[1:3] == ["start", "--attach"]:
             raise subprocess.TimeoutExpired(command, timeout=15)
+        if command[1:2] == ["inspect"]:
+            return SimpleNamespace(returncode=0, stdout="sandbox-volume\n", stderr="")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)

@@ -7,6 +7,7 @@ from app.api.source_routes import router as source_router
 from app.core.config import settings
 from app.core.logging import configure_logging
 from app.database.connection import connect_database, close_database
+from app.services.ai_runtime import apply_runtime_settings, load_runtime_settings
 
 configure_logging()
 
@@ -14,6 +15,7 @@ configure_logging()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await connect_database()
+    apply_runtime_settings(await load_runtime_settings())
     yield
     await close_database()
 
